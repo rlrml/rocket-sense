@@ -1083,12 +1083,10 @@ async fn resolve_player_display_name(
         .transpose()
 }
 
-async fn load_player_profile(
-    pool: &sqlx::PgPool,
-    identity: &PlayerIdentity,
-    filters: &PlayerProfileFilters,
-    viewer_user_id: Option<Uuid>,
-) -> Result<Option<PlayerProfileResponse>, sqlx::Error> {
+fn player_profile_summary_query<'args>(
+    identity: &'args PlayerIdentity,
+    filters: &'args PlayerProfileFilters,
+) -> QueryBuilder<'args, Postgres> {
     let mut summary_query = QueryBuilder::<Postgres>::new(
         r#"
         SELECT
@@ -1097,13 +1095,7 @@ async fn load_player_profile(
             MAX(COALESCE(r.replay_date, r.created_at)) AS last_seen_at,
             BOOL_OR(rp.is_pro) AS is_pro,
             MAX(pi.public_display_name) AS public_display_name,
-            MAX(pi.current_display_name) AS current_display_name,
-            COALESCE(MAX(pi.public_display_name), MAX(pi.current_display_name), (
-                ARRAY_REMOVE(
-                    ARRAY_AGG(rp.name ORDER BY COALESCE(r.replay_date, r.created_at) DESC NULLS LAST, r.created_at DESC),
-                    NULL
-                )
-            )[1]) AS display_name
+            MAX(pi.current_display_name) AS current_display_name
         FROM replay_players rp
         JOIN replays r ON r.id = rp.replay_id
         LEFT JOIN player_identities pi
@@ -1112,6 +1104,52 @@ async fn load_player_profile(
         "#,
     );
     append_target_player_filters(&mut summary_query, identity, filters);
+    summary_query
+}
+
+fn latest_player_name_query<'args>(
+    identity: &'args PlayerIdentity,
+    filters: &'args PlayerProfileFilters,
+) -> QueryBuilder<'args, Postgres> {
+    let mut query = QueryBuilder::<Postgres>::new(
+        r#"
+        SELECT rp.name
+        FROM replay_players rp
+        JOIN replays r ON r.id = rp.replay_id
+        "#,
+    );
+    append_target_player_filters(&mut query, identity, filters);
+    query.push(
+        r#"
+          AND rp.name IS NOT NULL
+        ORDER BY COALESCE(r.replay_date, r.created_at) DESC NULLS LAST, r.created_at DESC
+        LIMIT 1
+        "#,
+    );
+    query
+}
+
+async fn load_latest_player_name(
+    pool: &sqlx::PgPool,
+    identity: &PlayerIdentity,
+    filters: &PlayerProfileFilters,
+) -> Result<Option<String>, sqlx::Error> {
+    let mut query = latest_player_name_query(identity, filters);
+    query
+        .build()
+        .fetch_optional(pool)
+        .await?
+        .map(|row| row.try_get("name"))
+        .transpose()
+}
+
+async fn load_player_profile(
+    pool: &sqlx::PgPool,
+    identity: &PlayerIdentity,
+    filters: &PlayerProfileFilters,
+    viewer_user_id: Option<Uuid>,
+) -> Result<Option<PlayerProfileResponse>, sqlx::Error> {
+    let mut summary_query = player_profile_summary_query(identity, filters);
     let summary = summary_query.build().fetch_one(pool).await?;
 
     let replay_count: i64 = summary.try_get("replay_count")?;
@@ -1119,16 +1157,31 @@ async fn load_player_profile(
         return Ok(None);
     }
 
-    let names = load_player_names(pool, identity, filters).await?;
-    let tags = load_player_tags(pool, identity).await?;
-    let latest_replays = load_player_replays(pool, identity, filters, viewer_user_id, 10).await?;
+    let public_display_name: Option<String> = summary.try_get("public_display_name")?;
+    let current_display_name: Option<String> = summary.try_get("current_display_name")?;
+    let direct_display_name = public_display_name
+        .clone()
+        .or_else(|| current_display_name.clone());
+
+    let (names, tags, latest_replays, fallback_display_name) = tokio::try_join!(
+        load_player_names(pool, identity, filters),
+        load_player_tags(pool, identity),
+        load_player_replays(pool, identity, filters, viewer_user_id, 10),
+        async {
+            if direct_display_name.is_none() {
+                load_latest_player_name(pool, identity, filters).await
+            } else {
+                Ok(None)
+            }
+        },
+    )?;
 
     Ok(Some(PlayerProfileResponse {
         platform: identity.platform.clone(),
         platform_player_id: identity.platform_player_id.clone(),
-        display_name: summary.try_get("display_name")?,
-        public_display_name: summary.try_get("public_display_name")?,
-        current_display_name: summary.try_get("current_display_name")?,
+        display_name: direct_display_name.or(fallback_display_name),
+        public_display_name,
+        current_display_name,
         names,
         replay_count: replay_count as u64,
         first_seen_at: summary.try_get("first_seen_at")?,

@@ -997,3 +997,17 @@ fn accumulate_group_boost_tracks_ignores_tracks_without_a_player() {
     // ...but no per-player totals are recorded for an absent player id.
     assert!(accumulators.is_empty());
 }
+
+#[test]
+fn group_boost_totals_queries_use_materialized_table_with_unmaterialized_fallback() {
+    let materialized = super::GROUP_BOOST_TOTALS_MATERIALIZED_SQL;
+    assert!(materialized.contains("JOIN player_replay_boost b"));
+    assert!(materialized.contains("MAX(tracked_seconds) AS replay_duration"));
+    assert!(materialized.contains("GROUP BY gbr.player_subject_id"));
+    assert!(!materialized.contains("replay_boost_tracks"));
+
+    let fallback = super::GROUP_BOOST_TOTALS_FALLBACK_SQL;
+    assert!(fallback.contains("FROM replay_boost_tracks t"));
+    assert!(fallback.contains("NOT EXISTS"));
+    assert!(fallback.contains("FROM player_replay_boost b"));
+}
