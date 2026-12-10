@@ -10,7 +10,7 @@ export function installChunkLoadRecovery(): void {
   });
 }
 
-export function lazyWithChunkLoadRecovery<T extends ComponentType<unknown>>(
+export function lazyWithChunkLoadRecovery<T extends ComponentType<any>>(
   loader: () => Promise<{ default: T }>,
 ): LazyExoticComponent<T> {
   return lazy(() => loader().catch(reloadAfterChunkLoadFailure));

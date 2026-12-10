@@ -17,6 +17,7 @@ import {
   Trophy,
 } from "lucide-react";
 import type { ComponentType } from "react";
+import { lazyWithChunkLoadRecovery } from "../chunkLoadRecovery";
 import type {
   MechanicEventResponse,
   ReplayPlayer,
@@ -24,7 +25,7 @@ import type {
   ReplayPlayerPositioningSummary,
 } from "../types";
 import { AerialsDetail, aerialEventTypes } from "./aerials";
-import { BoostDetail, boostEventTypes } from "./boost";
+import { boostEventTypes } from "./boostUnits";
 import { CoreDetail, coreEventTypes } from "./core";
 import { GoalsDetail, goalEventTypes } from "./goals";
 import { GroundPlayDetail, groundPlayEventTypes } from "./groundPlay";
@@ -37,6 +38,12 @@ import { PossessionDetail, possessionEventTypes } from "./possession";
 import { RotationDetail, rotationEventTypes } from "./rotation";
 import { ShotMapDetail, shotMapEventTypes } from "./shotMap";
 import { TouchesDetail, touchEventTypes } from "./touches";
+
+// Lazily load BoostDetail so recharts (~350 kB) is only downloaded when a user
+// opens the Boost tab rather than eagerly on every replay/player page load.
+const BoostDetail = lazyWithChunkLoadRecovery(() =>
+  import("./boost").then((module) => ({ default: module.BoostDetail })),
+);
 
 export interface StatDetailProps {
   events: MechanicEventResponse[];

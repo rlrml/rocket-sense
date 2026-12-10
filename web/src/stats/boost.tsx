@@ -51,7 +51,7 @@ import { useSearchParamState } from "./useSearchParamState";
 // collection (with a `detection` provenance attribute) plus respawn events.
 // Continuous boost amount and cumulative totals come from accumulation tracks
 // fetched separately (see useBoostTracks), not from discrete events.
-export const boostEventTypes = ["boost_pickup", "boost_respawn"];
+export { boostEventTypes } from "./boostUnits";
 interface BoostPlayerSummary {
   key: string;
   name: string;
