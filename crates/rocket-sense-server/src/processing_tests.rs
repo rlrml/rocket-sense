@@ -2365,7 +2365,7 @@ async fn reprocess_populates_all_materialized_tables() {
     // The real worker path: analyze + persist (all writers, prune, GC).
     process_replay(
         pool.clone(),
-        storage,
+        Arc::clone(&storage),
         replay_id,
         file_sha256,
         stored.key.clone(),
@@ -2404,10 +2404,79 @@ async fn reprocess_populates_all_materialized_tables() {
         summary.push((table, count));
     }
 
+    let (analysis_run_id, event_stream_key, event_stream_sha256): (Uuid, String, String) =
+        sqlx::query_as(
+            "SELECT run.id, run.event_stream_object_key, run.event_stream_sha256 \
+             FROM replays r JOIN analysis_runs run ON run.id = r.canonical_analysis_run_id \
+             WHERE r.id = $1",
+        )
+        .bind(replay_id)
+        .fetch_one(&pool)
+        .await
+        .expect("load canonical analysis run");
+    let event_stream_bytes = storage
+        .get(&event_stream_key)
+        .await
+        .expect("read event stream object");
+    assert_eq!(event_stream_sha256, sha256_hex(&event_stream_bytes));
+
+    // The live path materializes boost from in-memory tracks; the backfill path
+    // reads `replay_boost_tracks` back from Postgres. Both must agree.
+    let boost_rows_sql = "SELECT coalesce(json_agg(to_jsonb(b) - 'created_at' \
+                          ORDER BY b.player_subject_id)::text, '[]') \
+                          FROM player_replay_boost b \
+                          WHERE b.replay_id = $1 AND b.analysis_run_id = $2";
+    let live_boost: String = sqlx::query_scalar(boost_rows_sql)
+        .bind(replay_id)
+        .bind(analysis_run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("load live boost rows");
+    insert_player_replay_boost(&pool, analysis_run_id, replay_id)
+        .await
+        .expect("re-materialize boost from stored tracks");
+    let backfill_boost: String = sqlx::query_scalar(boost_rows_sql)
+        .bind(replay_id)
+        .bind(analysis_run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("load backfilled boost rows");
+    // serde_json's default float parser can be off by an ULP when reading the
+    // tracks back from JSONB, so the paths agree only to float noise.
+    assert_json_approx_eq(
+        &serde_json::from_str(&live_boost).unwrap(),
+        &serde_json::from_str(&backfill_boost).unwrap(),
+    );
+
     let _ = std::fs::remove_dir_all(&storage_root);
 
     for (table, count) in summary {
         assert!(count > 0, "{table} had no rows after reprocess");
+    }
+}
+
+fn assert_json_approx_eq(left: &serde_json::Value, right: &serde_json::Value) {
+    use serde_json::Value;
+    match (left, right) {
+        (Value::Number(l), Value::Number(r)) => {
+            let (l, r) = (l.as_f64().unwrap(), r.as_f64().unwrap());
+            assert!(
+                (l - r).abs() <= 1e-9 * l.abs().max(r.abs()).max(1.0),
+                "{l} != {r}"
+            );
+        }
+        (Value::Array(l), Value::Array(r)) => {
+            assert_eq!(l.len(), r.len());
+            l.iter()
+                .zip(r)
+                .for_each(|(l, r)| assert_json_approx_eq(l, r));
+        }
+        (Value::Object(l), Value::Object(r)) => {
+            assert_eq!(l.keys().collect::<Vec<_>>(), r.keys().collect::<Vec<_>>());
+            l.iter()
+                .for_each(|(key, l)| assert_json_approx_eq(l, &r[key]));
+        }
+        _ => assert_eq!(left, right),
     }
 }
 

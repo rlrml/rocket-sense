@@ -300,9 +300,25 @@ impl ObjectStorage for LocalStorage {
         content_type: Option<mime::Mime>,
         storage_encoding: StorageEncoding,
     ) -> Result<StoredObject, StorageError> {
-        let stored_bytes = encode_bytes(&bytes, storage_encoding)?;
         let stored_key = self.key_for_encoding(key, storage_encoding);
         let path = self.resolve_key(&stored_key)?;
+        let byte_size = bytes.len() as u64;
+        let (stored_bytes, sha256, storage_sha256) = tokio::task::spawn_blocking(move || {
+            let sha256 = sha256_hex(&bytes);
+            let stored_bytes = encode_bytes(&bytes, storage_encoding)?;
+            let storage_sha256 = if storage_encoding == StorageEncoding::Identity {
+                sha256.clone()
+            } else {
+                sha256_hex(&stored_bytes)
+            };
+            Ok::<_, StorageError>((stored_bytes, sha256, storage_sha256))
+        })
+        .await
+        .map_err(|error| StorageError::Encode {
+            encoding: storage_encoding,
+            source: std::io::Error::other(format!("storage encoding task panicked: {error}")),
+        })??;
+
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .await
@@ -312,21 +328,38 @@ impl ObjectStorage for LocalStorage {
                 })?;
         }
 
-        fs::write(&path, &stored_bytes)
-            .await
-            .map_err(|source| StorageError::Write {
-                key: stored_key.clone(),
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("object");
+        let temp_name = format!(".{file_name}.{}.tmp", uuid::Uuid::now_v7());
+        let temp_path = match path.parent() {
+            Some(parent) => parent.join(temp_name),
+            None => PathBuf::from(temp_name),
+        };
+
+        let write_result = async {
+            fs::write(&temp_path, &stored_bytes).await?;
+            fs::rename(&temp_path, &path).await?;
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+        if let Err(source) = write_result {
+            let _ = fs::remove_file(&temp_path).await;
+            return Err(StorageError::Write {
+                key: stored_key,
                 source,
-            })?;
+            });
+        }
 
         Ok(StoredObject {
             key: stored_key,
             content_type,
-            byte_size: bytes.len() as u64,
-            sha256: sha256_hex(&bytes),
+            byte_size,
+            sha256,
             storage_encoding,
             storage_byte_size: stored_bytes.len() as u64,
-            storage_sha256: sha256_hex(&stored_bytes),
+            storage_sha256,
         })
     }
 
@@ -337,13 +370,20 @@ impl ObjectStorage for LocalStorage {
             source,
         })?;
         let encoding = storage_encoding_from_key(key);
-        decode_bytes(&stored_bytes, encoding).map_err(|error| match error {
-            StorageError::Decode { .. } => error,
-            _ => StorageError::Read {
-                key: key.to_owned(),
-                source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
-            },
-        })
+        let key_owned = key.to_owned();
+        tokio::task::spawn_blocking(move || decode_bytes(&stored_bytes, encoding))
+            .await
+            .map_err(|error| StorageError::Read {
+                key: key_owned.clone(),
+                source: std::io::Error::other(format!("storage decoding task panicked: {error}")),
+            })?
+            .map_err(|error| match error {
+                StorageError::Decode { .. } => error,
+                _ => StorageError::Read {
+                    key: key_owned,
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+                },
+            })
     }
 
     async fn delete(&self, key: &str) -> Result<(), StorageError> {
