@@ -203,15 +203,8 @@ async fn load_player_stat_overview(
     pool: &sqlx::PgPool,
     query: &PlayerOverviewQuery,
 ) -> Result<PlayerStatOverviewResponse, sqlx::Error> {
-    let (
-        (replay_count, goals_scored, team_size),
-        mut goal_tags,
-        (rotation_roles, rotation_depths),
-        (player_active_time_seconds, teammate_active_time_seconds, opponent_active_time_seconds),
-        counters,
-        (mvp_count, mvp_expected),
-    ) = tokio::try_join!(
-        load_goal_totals(pool, query),
+    let (roster, mut goal_tags, (rotation_roles, rotation_depths)) = tokio::try_join!(
+        load_player_overview_roster_summary(pool, query),
         async {
             if query.include_goal_tags {
                 load_goal_tag_aggregates(pool, query).await
@@ -226,10 +219,18 @@ async fn load_player_stat_overview(
                 Ok((Vec::new(), Vec::new()))
             }
         },
-        load_goal_rate_denominators(pool, query),
-        load_scoring_counters(pool, query),
-        load_mvp_summary(pool, query),
     )?;
+
+    let replay_count = roster.replay_count;
+    let goals_scored = roster.counters.player_goals;
+    let team_size = roster.team_size;
+    let player_active_time_seconds = roster.player_active_time_seconds;
+    let teammate_active_time_seconds = roster.teammate_active_time_seconds;
+    let opponent_active_time_seconds = roster.opponent_active_time_seconds;
+    let counters = roster.counters;
+    let mvp_count = roster.mvp_count;
+    let mvp_expected = roster.mvp_expected;
+
     for tag in &mut goal_tags {
         if goals_scored > 0 {
             tag.share_of_goals = Some(tag.count as f64 / goals_scored as f64);
@@ -306,7 +307,19 @@ fn push_target_appearances_cte<'args>(
     builder.push(
         r#"
         WITH target_appearances AS MATERIALIZED (
-            SELECT rp.id, rp.replay_id, r.canonical_analysis_run_id AS run_id, rp.team, rp.active_time_seconds, rp.score, rp.goals, rp.assists, rp.shots, rp.saves
+            SELECT
+                rp.id,
+                rp.replay_id,
+                r.canonical_analysis_run_id AS run_id,
+                rp.team,
+                rp.active_time_seconds,
+                rp.score,
+                rp.goals,
+                rp.assists,
+                rp.shots,
+                rp.saves,
+                r.team_zero_score,
+                r.team_one_score
             FROM replay_players rp
             JOIN replays r ON r.id = rp.replay_id
         "#,
@@ -339,50 +352,6 @@ fn push_goal_events_cte(builder: &mut QueryBuilder<'_, Postgres>) {
         )
         "#,
     );
-}
-
-async fn load_goal_totals(
-    pool: &sqlx::PgPool,
-    query: &PlayerOverviewQuery,
-) -> Result<(u64, u64, Option<u32>), sqlx::Error> {
-    let mut builder = QueryBuilder::<Postgres>::new("");
-    push_target_appearances_cte(&mut builder, query);
-    // `target_team_sizes` is the number of players on the target's team in each
-    // replay (the player plus their teammates). When every replay shares one
-    // size the set is a single playlist shape (e.g. all doubles), which the UI
-    // uses to gate team-size-specific math.
-    builder.push(
-        r#"
-        , target_team_sizes AS (
-            SELECT target.replay_id, COUNT(member.id) AS team_size
-            FROM target_appearances target
-            JOIN replay_players member
-              ON member.replay_id = target.replay_id
-             AND member.team IS NOT NULL
-             AND target.team IS NOT NULL
-             AND member.team = target.team
-            GROUP BY target.replay_id
-        )
-        SELECT
-            (SELECT COUNT(DISTINCT replay_id) FROM target_appearances) AS replay_count,
-            (SELECT COALESCE(SUM(goals), 0) FROM target_appearances) AS goals_scored,
-            (SELECT COUNT(DISTINCT team_size) FROM target_team_sizes) AS distinct_team_sizes,
-            (SELECT MIN(team_size) FROM target_team_sizes) AS uniform_team_size
-        "#,
-    );
-
-    let row = builder.build().fetch_one(pool).await?;
-    let team_size = if count_column(&row, "distinct_team_sizes")? == 1 {
-        row.try_get::<Option<i64>, _>("uniform_team_size")?
-            .map(|size| size as u32)
-    } else {
-        None
-    };
-    Ok((
-        count_column(&row, "replay_count")?,
-        count_column(&row, "goals_scored")?,
-        team_size,
-    ))
 }
 
 /// Push a `teammate_goal_events` CTE (requires `target_appearances`) selecting
@@ -535,49 +504,6 @@ async fn load_goal_tag_aggregates(
         .collect()
 }
 
-/// Active-time denominators (seconds) for the target player and their pooled
-/// teammates/opponents across the filtered replay set, used to turn goal-tag
-/// counts into per-minute rates.
-async fn load_goal_rate_denominators(
-    pool: &sqlx::PgPool,
-    query: &PlayerOverviewQuery,
-) -> Result<(Option<f64>, Option<f64>, Option<f64>), sqlx::Error> {
-    let mut builder = QueryBuilder::<Postgres>::new("");
-    push_target_appearances_cte(&mut builder, query);
-    builder.push(
-        r#"
-        , teammate_appearances AS (
-            SELECT DISTINCT teammate.id, teammate.active_time_seconds
-            FROM target_appearances target
-            JOIN replay_players teammate
-              ON teammate.replay_id = target.replay_id
-             AND teammate.team = target.team
-             AND teammate.id <> target.id
-        ),
-        opponent_appearances AS (
-            SELECT DISTINCT opponent.id, opponent.active_time_seconds
-            FROM target_appearances target
-            JOIN replay_players opponent
-              ON opponent.replay_id = target.replay_id
-             AND opponent.team IS NOT NULL
-             AND target.team IS NOT NULL
-             AND opponent.team <> target.team
-        )
-        SELECT
-            (SELECT SUM(active_time_seconds) FROM target_appearances) AS player_active_time_seconds,
-            (SELECT SUM(active_time_seconds) FROM teammate_appearances) AS teammate_active_time_seconds,
-            (SELECT SUM(active_time_seconds) FROM opponent_appearances) AS opponent_active_time_seconds
-        "#,
-    );
-
-    let row = builder.build().fetch_one(pool).await?;
-    Ok((
-        nonnegative_seconds(row.try_get("player_active_time_seconds")?),
-        nonnegative_seconds(row.try_get("teammate_active_time_seconds")?),
-        nonnegative_seconds(row.try_get("opponent_active_time_seconds")?),
-    ))
-}
-
 #[derive(Debug, Default)]
 struct ScoringCounters {
     player_score: u64,
@@ -597,34 +523,147 @@ struct ScoringCounters {
     opponent_saves: u64,
 }
 
-/// Sum the scoreboard counters for the target player and the pooled
-/// teammate set across the filtered replay set.
-async fn load_scoring_counters(
-    pool: &sqlx::PgPool,
-    query: &PlayerOverviewQuery,
-) -> Result<ScoringCounters, sqlx::Error> {
+#[derive(Debug, Default)]
+struct PlayerOverviewRosterSummary {
+    replay_count: u64,
+    team_size: Option<u32>,
+    player_active_time_seconds: Option<f64>,
+    teammate_active_time_seconds: Option<f64>,
+    opponent_active_time_seconds: Option<f64>,
+    counters: ScoringCounters,
+    mvp_count: u64,
+    mvp_expected: f64,
+}
+
+/// Consolidated roster query computing replay count, uniform team size,
+/// active-time rate denominators, player/teammate/opponent scoreboard counters,
+/// and MVP standing from a single `target_appearances` + `replay_roster` scan.
+fn build_player_overview_roster_summary_query<'args>(
+    query: &'args PlayerOverviewQuery,
+) -> QueryBuilder<'args, Postgres> {
     let mut builder = QueryBuilder::<Postgres>::new("");
     push_target_appearances_cte(&mut builder, query);
+    // `replay_roster` scans `replay_players` once for all matched replays and
+    // feeds team sizes, teammate/opponent denominators + counters, and MVP
+    // winning-team stats without re-scanning `replay_players` or `replays`.
     builder.push(
         r#"
-        , teammate_appearances AS (
-            SELECT DISTINCT teammate.id, teammate.score, teammate.goals, teammate.assists, teammate.shots, teammate.saves
+        , replay_ids AS MATERIALIZED (
+            SELECT DISTINCT replay_id FROM target_appearances
+        ),
+        replay_roster AS MATERIALIZED (
+            SELECT
+                member.id,
+                member.replay_id,
+                member.team,
+                member.active_time_seconds,
+                member.score,
+                member.goals,
+                member.assists,
+                member.shots,
+                member.saves
+            FROM replay_ids ri
+            JOIN replay_players member ON member.replay_id = ri.replay_id
+        ),
+        target_team_sizes AS (
+            SELECT target.replay_id, COUNT(member.id) AS team_size
             FROM target_appearances target
-            JOIN replay_players teammate
+            JOIN replay_roster member
+              ON member.replay_id = target.replay_id
+             AND member.team IS NOT NULL
+             AND target.team IS NOT NULL
+             AND member.team = target.team
+            GROUP BY target.replay_id
+        ),
+        teammate_appearances AS (
+            SELECT DISTINCT
+                teammate.id,
+                teammate.active_time_seconds,
+                teammate.score,
+                teammate.goals,
+                teammate.assists,
+                teammate.shots,
+                teammate.saves
+            FROM target_appearances target
+            JOIN replay_roster teammate
               ON teammate.replay_id = target.replay_id
              AND teammate.team = target.team
              AND teammate.id <> target.id
         ),
         opponent_appearances AS (
-            SELECT DISTINCT opponent.id, opponent.score, opponent.goals, opponent.assists, opponent.shots, opponent.saves
+            SELECT DISTINCT
+                opponent.id,
+                opponent.active_time_seconds,
+                opponent.score,
+                opponent.goals,
+                opponent.assists,
+                opponent.shots,
+                opponent.saves
             FROM target_appearances target
-            JOIN replay_players opponent
+            JOIN replay_roster opponent
               ON opponent.replay_id = target.replay_id
              AND opponent.team IS NOT NULL
              AND target.team IS NOT NULL
              AND opponent.team <> target.team
+        ),
+        mvp_replays AS (
+            SELECT DISTINCT ON (ta.replay_id)
+                ta.replay_id,
+                ta.team AS target_team,
+                ta.score AS target_score,
+                CASE
+                    WHEN ta.team_zero_score IS NULL OR ta.team_one_score IS NULL
+                        OR ta.team_zero_score = ta.team_one_score THEN NULL
+                    WHEN ta.team_zero_score > ta.team_one_score THEN 0
+                    ELSE 1
+                END AS winning_team
+            FROM target_appearances ta
+            ORDER BY ta.replay_id, ta.score DESC NULLS LAST
+        ),
+        winning_team_stats AS (
+            SELECT
+                replay_id,
+                team,
+                COUNT(*) AS win_size,
+                MAX(score) AS win_max_score
+            FROM replay_roster
+            WHERE team IS NOT NULL
+            GROUP BY replay_id, team
+        ),
+        mvp_summary AS (
+            SELECT
+                COUNT(*) FILTER (
+                    WHERE mr.winning_team IS NOT NULL
+                      AND mr.target_team = mr.winning_team
+                      AND mr.target_score IS NOT NULL
+                      AND win.win_max_score IS NOT NULL
+                      AND mr.target_score = win.win_max_score
+                ) AS mvp_count,
+                COALESCE(SUM(
+                    CASE
+                        WHEN mr.winning_team IS NOT NULL
+                            AND mr.target_team = mr.winning_team
+                            AND win.win_max_score IS NOT NULL
+                            AND win.win_size > 0
+                        THEN 1.0 / win.win_size
+                        ELSE 0
+                    END
+                -- `1.0 / win.win_size` is NUMERIC in Postgres, so the whole sum is
+                -- too; cast to double precision to match the f64 decode below.
+                ), 0)::double precision AS mvp_expected
+            FROM mvp_replays mr
+            LEFT JOIN winning_team_stats win
+              ON mr.winning_team IS NOT NULL
+             AND win.replay_id = mr.replay_id
+             AND win.team = mr.winning_team
         )
         SELECT
+            (SELECT COUNT(DISTINCT replay_id) FROM target_appearances) AS replay_count,
+            (SELECT COUNT(DISTINCT team_size) FROM target_team_sizes) AS distinct_team_sizes,
+            (SELECT MIN(team_size) FROM target_team_sizes) AS uniform_team_size,
+            (SELECT SUM(active_time_seconds) FROM target_appearances) AS player_active_time_seconds,
+            (SELECT SUM(active_time_seconds) FROM teammate_appearances) AS teammate_active_time_seconds,
+            (SELECT SUM(active_time_seconds) FROM opponent_appearances) AS opponent_active_time_seconds,
             (SELECT COALESCE(SUM(score), 0) FROM target_appearances) AS player_score,
             (SELECT COALESCE(SUM(goals), 0) FROM target_appearances) AS player_goals,
             (SELECT COALESCE(SUM(assists), 0) FROM target_appearances) AS player_assists,
@@ -639,98 +678,60 @@ async fn load_scoring_counters(
             (SELECT COALESCE(SUM(goals), 0) FROM opponent_appearances) AS opponent_goals,
             (SELECT COALESCE(SUM(assists), 0) FROM opponent_appearances) AS opponent_assists,
             (SELECT COALESCE(SUM(shots), 0) FROM opponent_appearances) AS opponent_shots,
-            (SELECT COALESCE(SUM(saves), 0) FROM opponent_appearances) AS opponent_saves
+            (SELECT COALESCE(SUM(saves), 0) FROM opponent_appearances) AS opponent_saves,
+            (SELECT mvp_count FROM mvp_summary) AS mvp_count,
+            (SELECT mvp_expected FROM mvp_summary) AS mvp_expected
         "#,
     );
-
-    let row = builder.build().fetch_one(pool).await?;
-    Ok(ScoringCounters {
-        player_score: count_column(&row, "player_score")?,
-        player_goals: count_column(&row, "player_goals")?,
-        player_assists: count_column(&row, "player_assists")?,
-        player_shots: count_column(&row, "player_shots")?,
-        player_saves: count_column(&row, "player_saves")?,
-        teammate_score: count_column(&row, "teammate_score")?,
-        teammate_goals: count_column(&row, "teammate_goals")?,
-        teammate_assists: count_column(&row, "teammate_assists")?,
-        teammate_shots: count_column(&row, "teammate_shots")?,
-        teammate_saves: count_column(&row, "teammate_saves")?,
-        opponent_score: count_column(&row, "opponent_score")?,
-        opponent_goals: count_column(&row, "opponent_goals")?,
-        opponent_assists: count_column(&row, "opponent_assists")?,
-        opponent_shots: count_column(&row, "opponent_shots")?,
-        opponent_saves: count_column(&row, "opponent_saves")?,
-    })
+    builder
 }
 
-/// Count the player's MVP replays and accumulate the fair-share baseline.
-///
-/// One row per replay (deduped to the player's highest-scoring appearance) is
-/// joined to the winning team's scoreboard. The player is MVP when they are on
-/// the winning team and their score ties the team's top score — ties credit
-/// every tied player, but exact scoreboard ties are vanishingly rare. The
-/// fair-share sum adds `1 / winning_team_size` for each decidable win (a game
-/// with scoreboard scores), the rate the player would average if MVP were shared
-/// evenly among the winning side.
-async fn load_mvp_summary(
+async fn load_player_overview_roster_summary(
     pool: &sqlx::PgPool,
     query: &PlayerOverviewQuery,
-) -> Result<(u64, f64), sqlx::Error> {
-    let mut builder = QueryBuilder::<Postgres>::new("");
-    push_target_appearances_cte(&mut builder, query);
-    builder.push(
-        r#"
-        , mvp_replays AS (
-            SELECT DISTINCT ON (ta.replay_id)
-                ta.replay_id,
-                ta.team AS target_team,
-                ta.score AS target_score,
-                CASE
-                    WHEN r.team_zero_score IS NULL OR r.team_one_score IS NULL
-                        OR r.team_zero_score = r.team_one_score THEN NULL
-                    WHEN r.team_zero_score > r.team_one_score THEN 0
-                    ELSE 1
-                END AS winning_team
-            FROM target_appearances ta
-            JOIN replays r ON r.id = ta.replay_id
-            ORDER BY ta.replay_id, ta.score DESC NULLS LAST
-        )
-        SELECT
-            COUNT(*) FILTER (
-                WHERE mr.winning_team IS NOT NULL
-                  AND mr.target_team = mr.winning_team
-                  AND mr.target_score IS NOT NULL
-                  AND win.win_max_score IS NOT NULL
-                  AND mr.target_score = win.win_max_score
-            ) AS mvp_count,
-            COALESCE(SUM(
-                CASE
-                    WHEN mr.winning_team IS NOT NULL
-                        AND mr.target_team = mr.winning_team
-                        AND win.win_max_score IS NOT NULL
-                        AND win.win_size > 0
-                    THEN 1.0 / win.win_size
-                    ELSE 0
-                END
-            -- `1.0 / win.win_size` is NUMERIC in Postgres, so the whole sum is
-            -- too; cast to double precision to match the f64 decode below.
-            ), 0)::double precision AS mvp_expected
-        FROM mvp_replays mr
-        LEFT JOIN LATERAL (
-            SELECT COUNT(*) AS win_size, MAX(wrp.score) AS win_max_score
-            FROM replay_players wrp
-            WHERE wrp.replay_id = mr.replay_id
-              AND wrp.team = mr.winning_team
-        ) win ON mr.winning_team IS NOT NULL
-        "#,
-    );
-
+) -> Result<PlayerOverviewRosterSummary, sqlx::Error> {
+    let mut builder = build_player_overview_roster_summary_query(query);
     let row = builder.build().fetch_one(pool).await?;
-    let count = count_column(&row, "mvp_count")?;
-    let expected = finite_value(row.try_get("mvp_expected")?)
+    let team_size = if count_column(&row, "distinct_team_sizes")? == 1 {
+        row.try_get::<Option<i64>, _>("uniform_team_size")?
+            .map(|size| size as u32)
+    } else {
+        None
+    };
+    let mvp_expected = finite_value(row.try_get("mvp_expected")?)
         .filter(|value| *value >= 0.0)
         .unwrap_or(0.0);
-    Ok((count, expected))
+
+    Ok(PlayerOverviewRosterSummary {
+        replay_count: count_column(&row, "replay_count")?,
+        team_size,
+        player_active_time_seconds: nonnegative_seconds(row.try_get("player_active_time_seconds")?),
+        teammate_active_time_seconds: nonnegative_seconds(
+            row.try_get("teammate_active_time_seconds")?,
+        ),
+        opponent_active_time_seconds: nonnegative_seconds(
+            row.try_get("opponent_active_time_seconds")?,
+        ),
+        counters: ScoringCounters {
+            player_score: count_column(&row, "player_score")?,
+            player_goals: count_column(&row, "player_goals")?,
+            player_assists: count_column(&row, "player_assists")?,
+            player_shots: count_column(&row, "player_shots")?,
+            player_saves: count_column(&row, "player_saves")?,
+            teammate_score: count_column(&row, "teammate_score")?,
+            teammate_goals: count_column(&row, "teammate_goals")?,
+            teammate_assists: count_column(&row, "teammate_assists")?,
+            teammate_shots: count_column(&row, "teammate_shots")?,
+            teammate_saves: count_column(&row, "teammate_saves")?,
+            opponent_score: count_column(&row, "opponent_score")?,
+            opponent_goals: count_column(&row, "opponent_goals")?,
+            opponent_assists: count_column(&row, "opponent_assists")?,
+            opponent_shots: count_column(&row, "opponent_shots")?,
+            opponent_saves: count_column(&row, "opponent_saves")?,
+        },
+        mvp_count: count_column(&row, "mvp_count")?,
+        mvp_expected,
+    })
 }
 
 /// Per-game rate (numerator over the replay count), or null when no games are in
@@ -769,6 +770,31 @@ async fn load_rotation_time_shares(
     load_rotation_time_shares_materialized(pool, query).await
 }
 
+fn build_rotation_time_shares_materialized_query<'args>(
+    query: &'args PlayerOverviewQuery,
+) -> QueryBuilder<'args, Postgres> {
+    let mut builder = QueryBuilder::<Postgres>::new(
+        r#"
+        SELECT
+            COALESCE(SUM(pos.behind_ball_seconds), 0.0) AS behind_ball_seconds,
+            COUNT(*) FILTER (WHERE pos.behind_ball_seconds > 0.0) AS behind_ball_spans,
+            COALESCE(SUM(pos.level_with_ball_seconds), 0.0) AS level_with_ball_seconds,
+            COUNT(*) FILTER (WHERE pos.level_with_ball_seconds > 0.0) AS level_with_ball_spans,
+            COALESCE(SUM(pos.ahead_of_ball_seconds), 0.0) AS ahead_of_ball_seconds,
+            COUNT(*) FILTER (WHERE pos.ahead_of_ball_seconds > 0.0) AS ahead_of_ball_spans
+        FROM player_replay_positioning pos
+        JOIN replays r
+          ON r.id = pos.replay_id
+         AND r.canonical_analysis_run_id = pos.analysis_run_id
+        WHERE pos.platform = "#,
+    );
+    builder.push_bind(&query.player.platform);
+    builder.push(" AND pos.platform_player_id = ");
+    builder.push_bind(&query.player.platform_player_id);
+    super::replay_set::append_replay_set_filters(&mut builder, &query.replay_set, "r");
+    builder
+}
+
 async fn load_rotation_time_shares_materialized(
     pool: &sqlx::PgPool,
     query: &PlayerOverviewQuery,
@@ -779,64 +805,47 @@ async fn load_rotation_time_shares_materialized(
     ),
     sqlx::Error,
 > {
-    let mut builder = QueryBuilder::<Postgres>::new(
-        r#"
-        SELECT *
-        FROM (
-            SELECT 'ball_depth_behind_ball'::text AS key, 'Behind Ball'::text AS display_name, COALESCE(SUM(pos.behind_ball_seconds), 0.0) AS seconds, COUNT(*) FILTER (WHERE pos.behind_ball_seconds > 0.0) AS span_count
-            FROM player_replay_positioning pos
-            JOIN replays r ON r.id = pos.replay_id AND r.canonical_analysis_run_id = pos.analysis_run_id
-            WHERE pos.platform = "#,
-    );
-    builder.push_bind(&query.player.platform);
-    builder.push(" AND pos.platform_player_id = ");
-    builder.push_bind(&query.player.platform_player_id);
-    super::replay_set::append_replay_set_filters(&mut builder, &query.replay_set, "r");
-    builder.push(
-        r#"
-            UNION ALL
-            SELECT 'ball_depth_level_with_ball'::text, 'Level With Ball'::text, COALESCE(SUM(pos.level_with_ball_seconds), 0.0), COUNT(*) FILTER (WHERE pos.level_with_ball_seconds > 0.0)
-            FROM player_replay_positioning pos
-            JOIN replays r ON r.id = pos.replay_id AND r.canonical_analysis_run_id = pos.analysis_run_id
-            WHERE pos.platform = "#,
-    );
-    builder.push_bind(&query.player.platform);
-    builder.push(" AND pos.platform_player_id = ");
-    builder.push_bind(&query.player.platform_player_id);
-    super::replay_set::append_replay_set_filters(&mut builder, &query.replay_set, "r");
-    builder.push(
-        r#"
-            UNION ALL
-            SELECT 'ball_depth_ahead_of_ball'::text, 'Ahead Of Ball'::text, COALESCE(SUM(pos.ahead_of_ball_seconds), 0.0), COUNT(*) FILTER (WHERE pos.ahead_of_ball_seconds > 0.0)
-            FROM player_replay_positioning pos
-            JOIN replays r ON r.id = pos.replay_id AND r.canonical_analysis_run_id = pos.analysis_run_id
-            WHERE pos.platform = "#,
-    );
-    builder.push_bind(&query.player.platform);
-    builder.push(" AND pos.platform_player_id = ");
-    builder.push_bind(&query.player.platform_player_id);
-    super::replay_set::append_replay_set_filters(&mut builder, &query.replay_set, "r");
-    builder.push(
-        r#"
-        ) rows
-        WHERE seconds > 0.0
-        ORDER BY seconds DESC, key
-        "#,
-    );
-
-    let rows = builder.build().fetch_all(pool).await?;
-    let depths = rows
-        .into_iter()
-        .map(|row| {
-            let seconds: Option<f64> = row.try_get("seconds")?;
-            Ok(RotationTimeShareResponse {
-                key: row.try_get("key")?,
-                display_name: display_label(&row.try_get::<String, _>("display_name")?),
-                seconds: finite_value(seconds).unwrap_or(0.0).max(0.0),
-                span_count: count_column(&row, "span_count")?,
-            })
-        })
-        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let mut builder = build_rotation_time_shares_materialized_query(query);
+    let row = builder.build().fetch_one(pool).await?;
+    let candidates = [
+        (
+            "ball_depth_behind_ball",
+            "Behind Ball",
+            "behind_ball_seconds",
+            "behind_ball_spans",
+        ),
+        (
+            "ball_depth_level_with_ball",
+            "Level With Ball",
+            "level_with_ball_seconds",
+            "level_with_ball_spans",
+        ),
+        (
+            "ball_depth_ahead_of_ball",
+            "Ahead Of Ball",
+            "ahead_of_ball_seconds",
+            "ahead_of_ball_spans",
+        ),
+    ];
+    let mut depths = Vec::new();
+    for (key, label, seconds_col, spans_col) in candidates {
+        let seconds = finite_value(row.try_get::<Option<f64>, _>(seconds_col)?)
+            .unwrap_or(0.0)
+            .max(0.0);
+        if seconds > 0.0 {
+            depths.push(RotationTimeShareResponse {
+                key: key.to_owned(),
+                display_name: display_label(label),
+                seconds,
+                span_count: count_column(&row, spans_col)?,
+            });
+        }
+    }
+    depths.sort_by(|a, b| {
+        b.seconds
+            .total_cmp(&a.seconds)
+            .then_with(|| a.key.cmp(&b.key))
+    });
     Ok((Vec::new(), depths))
 }
 

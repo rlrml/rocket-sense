@@ -13,6 +13,10 @@ use uuid::Uuid;
 use crate::rank_benchmark::BenchmarkWindow;
 
 use super::{
+    cohort_sql::{
+        push_materialized_cohort_ctes, push_player_cohort_case_expression,
+        push_roster_cohort_case_expression, PLURAL_COHORT_LABELS,
+    },
     event_stats::{count_column, push_kickoff_event_spawn_filter, KickoffSpawnFilter},
     query::{
         deserialize_string_vec, deserialize_uuid_vec, parse_bool_filter, parse_u32_filter,
@@ -480,6 +484,19 @@ struct StatDenominators {
     non_demo_active_time_seconds: Option<f64>,
     time_most_back_seconds: Option<f64>,
     time_most_forward_seconds: Option<f64>,
+}
+
+impl StatDenominators {
+    fn empty_player_cohort() -> Self {
+        Self {
+            replay_count: 0,
+            appearance_count: Some(0),
+            active_time_seconds: None,
+            non_demo_active_time_seconds: None,
+            time_most_back_seconds: None,
+            time_most_forward_seconds: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1174,55 +1191,14 @@ fn push_materialized_boost_cohorts<'a>(
         .player
         .as_ref()
         .expect("materialized boost requires player");
-    builder.push(
-        r#"
-        WITH target_appearances AS MATERIALIZED (
-            SELECT boost.replay_id, boost.team AS target_team, boost.analysis_run_id AS run_id
-            FROM player_replay_boost boost
-            JOIN replays r ON r.id = boost.replay_id AND r.canonical_analysis_run_id = boost.analysis_run_id
-            WHERE boost.platform = "#,
-    );
-    builder.push_bind(&player.platform);
-    builder.push(" AND boost.platform_player_id = ");
-    builder.push_bind(&player.platform_player_id);
-    append_replay_set_filters(builder, &filters.replay_set, "r");
-    builder.push(
-        r#"
-        ),
-        cohort_rows AS (
-            SELECT 'player'::text AS cohort, boost.*
-            FROM target_appearances ta
-            JOIN player_replay_boost boost
-              ON boost.replay_id = ta.replay_id AND boost.analysis_run_id = ta.run_id
-             AND boost.platform = "#,
-    );
-    builder.push_bind(&player.platform);
-    builder.push(" AND boost.platform_player_id = ");
-    builder.push_bind(&player.platform_player_id);
-    builder.push(
-        r#"
-            UNION ALL
-            SELECT 'teammates'::text AS cohort, boost.*
-            FROM target_appearances ta
-            JOIN player_replay_boost boost
-              ON boost.replay_id = ta.replay_id AND boost.analysis_run_id = ta.run_id
-             AND boost.team = ta.target_team
-             AND NOT (boost.platform = "#,
-    );
-    builder.push_bind(&player.platform);
-    builder.push(" AND boost.platform_player_id = ");
-    builder.push_bind(&player.platform_player_id);
-    builder.push(
-        r#")
-            UNION ALL
-            SELECT 'opponents'::text AS cohort, boost.*
-            FROM target_appearances ta
-            JOIN player_replay_boost boost
-              ON boost.replay_id = ta.replay_id AND boost.analysis_run_id = ta.run_id
-             AND boost.team IS NOT NULL AND ta.target_team IS NOT NULL
-             AND boost.team <> ta.target_team
-        )
-        "#,
+    push_materialized_cohort_ctes(
+        builder,
+        "player_replay_boost",
+        "boost",
+        "cohort_rows",
+        &filters.replay_set,
+        player,
+        PLURAL_COHORT_LABELS,
     );
 }
 
@@ -1937,57 +1913,32 @@ async fn load_stat_aggregates_base(
     include_touch_breakdown: bool,
     include_stat_counts: bool,
 ) -> Result<StatAggregateSetResponse, sqlx::Error> {
-    // These queries are independent; run them concurrently against the pool.
-    let teammate_fut = async {
+    // Collapse the target / teammate / opponent denominator scans into a single
+    // cohort-grouped query when teammates are included.
+    let denominators_fut = async {
         if filters.player.is_some() && filters.include_teammates {
-            Ok::<_, sqlx::Error>(Some(load_teammate_denominators(pool, filters).await?))
+            let (target, teammates, opponents) =
+                load_player_cohort_denominators(pool, filters).await?;
+            Ok::<_, sqlx::Error>((target, Some(teammates), Some(opponents)))
         } else {
-            Ok(None)
-        }
-    };
-    let opponent_fut = async {
-        if filters.player.is_some() && filters.include_teammates {
-            Ok::<_, sqlx::Error>(Some(load_opponent_denominators(pool, filters).await?))
-        } else {
-            Ok(None)
+            let target = load_target_denominators(pool, filters).await?;
+            Ok((target, None, None))
         }
     };
     // The rotation histogram is only surfaced on the top-level response, not on
-    // per-playlist groups, so skip the (expensive) query when grouping.
-    let histogram_fut = async {
-        if include_rotation_histogram && filters.include_rotation_histogram {
-            load_rotation_duration_histogram(pool, filters).await
-        } else {
-            Ok::<_, sqlx::Error>(Vec::new())
+    // per-playlist groups, so skip the (expensive) query when grouping. When
+    // teammates and materialized counts are enabled, load player + teammates +
+    // opponents in a single cohort-grouped query instead of three separate scans.
+    let histograms_fut = async {
+        if !(include_rotation_histogram && filters.include_rotation_histogram) {
+            return Ok::<_, sqlx::Error>((Vec::new(), Vec::new(), Vec::new()));
         }
-    };
-    // Teammate stint distribution, from the materialized first-man stints. Only
-    // served on the materialized path: the live version was a per-event scan over
-    // every teammate's rotation stints (with a jsonb attribute join) that
-    // dominated the aggregates latency (~15s), so `materialized=false` returns
-    // empty rather than resurrecting it.
-    let teammate_histogram_fut = async {
-        if include_rotation_histogram
-            && filters.include_rotation_histogram
-            && filters.player.is_some()
-            && filters.include_teammates
-            && filters.materialized_stat_counts
+        if filters.player.is_some() && filters.include_teammates && filters.materialized_stat_counts
         {
-            load_teammate_rotation_duration_histogram_materialized(pool, filters).await
+            load_player_cohort_rotation_duration_histograms_materialized(pool, filters).await
         } else {
-            Ok::<_, sqlx::Error>(Vec::new())
-        }
-    };
-    let opponent_histogram_fut = async {
-        if include_rotation_histogram
-            && filters.include_rotation_histogram
-            && filters.player.is_some()
-            && filters.include_teammates
-            && filters.materialized_stat_counts
-        {
-            load_opponent_rotation_duration_histogram_materialized(pool, filters).await
-        } else {
-            Ok::<_, sqlx::Error>(Vec::new())
+            let player_histogram = load_rotation_duration_histogram(pool, filters).await?;
+            Ok((player_histogram, Vec::new(), Vec::new()))
         }
     };
     let touch_breakdown_fut = async {
@@ -2013,60 +1964,99 @@ async fn load_stat_aggregates_base(
         }
     };
     let (
-        target_denominators,
-        teammate_denominators,
-        opponent_denominators,
+        (target_denominators, teammate_denominators, opponent_denominators),
         rows,
+        (
+            rotation_duration_histogram,
+            teammate_rotation_duration_histogram,
+            opponent_rotation_duration_histogram,
+        ),
+        touch_breakdown,
+    ) = tokio::try_join!(
+        denominators_fut,
+        stat_count_fut,
+        histograms_fut,
+        touch_breakdown_fut,
+    )?;
+
+    let stats = build_stat_aggregate_responses(
+        rows,
+        &target_denominators,
+        teammate_denominators.as_ref(),
+        opponent_denominators.as_ref(),
+    );
+
+    Ok(StatAggregateSetResponse {
+        replay_count: target_denominators.replay_count,
+        player_appearance_count: target_denominators.appearance_count,
+        active_time_seconds: target_denominators.active_time_seconds,
+        non_demo_active_time_seconds: target_denominators.non_demo_active_time_seconds,
+        time_most_back_seconds: target_denominators.time_most_back_seconds,
+        time_most_forward_seconds: target_denominators.time_most_forward_seconds,
+        teammate_appearance_count: teammate_denominators
+            .as_ref()
+            .and_then(|denominator| denominator.appearance_count),
+        teammate_active_time_seconds: teammate_denominators
+            .as_ref()
+            .and_then(|denominator| denominator.active_time_seconds),
+        teammate_non_demo_active_time_seconds: teammate_denominators
+            .as_ref()
+            .and_then(|denominator| denominator.non_demo_active_time_seconds),
+        teammate_time_most_back_seconds: teammate_denominators
+            .as_ref()
+            .and_then(|denominator| denominator.time_most_back_seconds),
+        teammate_time_most_forward_seconds: teammate_denominators
+            .as_ref()
+            .and_then(|denominator| denominator.time_most_forward_seconds),
+        opponent_appearance_count: opponent_denominators
+            .as_ref()
+            .and_then(|denominator| denominator.appearance_count),
+        opponent_active_time_seconds: opponent_denominators
+            .as_ref()
+            .and_then(|denominator| denominator.active_time_seconds),
+        opponent_non_demo_active_time_seconds: opponent_denominators
+            .as_ref()
+            .and_then(|denominator| denominator.non_demo_active_time_seconds),
+        opponent_time_most_back_seconds: opponent_denominators
+            .as_ref()
+            .and_then(|denominator| denominator.time_most_back_seconds),
+        opponent_time_most_forward_seconds: opponent_denominators
+            .as_ref()
+            .and_then(|denominator| denominator.time_most_forward_seconds),
+        rotation_duration_bucket_seconds: ROTATION_DURATION_BUCKET_SECONDS,
         rotation_duration_histogram,
         teammate_rotation_duration_histogram,
         opponent_rotation_duration_histogram,
         touch_breakdown,
-    ) = tokio::try_join!(
-        load_target_denominators(pool, filters),
-        teammate_fut,
-        opponent_fut,
-        stat_count_fut,
-        histogram_fut,
-        teammate_histogram_fut,
-        opponent_histogram_fut,
-        touch_breakdown_fut,
-    )?;
+        stats,
+        groups: Vec::new(),
+        groups_truncated: None,
+    })
+}
+
+fn build_stat_aggregate_responses(
+    rows: Vec<StatCountRow>,
+    target_denominators: &StatDenominators,
+    teammate_denominators: Option<&StatDenominators>,
+    opponent_denominators: Option<&StatDenominators>,
+) -> Vec<StatAggregateResponse> {
     let target_replay_count = target_denominators.replay_count.max(1) as f64;
     let teammate_appearance_count = teammate_denominators
-        .as_ref()
         .and_then(|denominator| denominator.appearance_count)
         .unwrap_or(0);
-    let teammate_active_time_seconds = teammate_denominators
-        .as_ref()
-        .and_then(|denominator| denominator.active_time_seconds);
-    let teammate_non_demo_active_time_seconds = teammate_denominators
-        .as_ref()
-        .and_then(|denominator| denominator.non_demo_active_time_seconds);
-    let teammate_time_most_back_seconds = teammate_denominators
-        .as_ref()
-        .and_then(|denominator| denominator.time_most_back_seconds);
-    let teammate_time_most_forward_seconds = teammate_denominators
-        .as_ref()
-        .and_then(|denominator| denominator.time_most_forward_seconds);
+    let teammate_active_time_seconds =
+        teammate_denominators.and_then(|denominator| denominator.active_time_seconds);
+    let teammate_non_demo_active_time_seconds =
+        teammate_denominators.and_then(|denominator| denominator.non_demo_active_time_seconds);
     let opponent_appearance_count = opponent_denominators
-        .as_ref()
         .and_then(|denominator| denominator.appearance_count)
         .unwrap_or(0);
-    let opponent_active_time_seconds = opponent_denominators
-        .as_ref()
-        .and_then(|denominator| denominator.active_time_seconds);
-    let opponent_non_demo_active_time_seconds = opponent_denominators
-        .as_ref()
-        .and_then(|denominator| denominator.non_demo_active_time_seconds);
-    let opponent_time_most_back_seconds = opponent_denominators
-        .as_ref()
-        .and_then(|denominator| denominator.time_most_back_seconds);
-    let opponent_time_most_forward_seconds = opponent_denominators
-        .as_ref()
-        .and_then(|denominator| denominator.time_most_forward_seconds);
+    let opponent_active_time_seconds =
+        opponent_denominators.and_then(|denominator| denominator.active_time_seconds);
+    let opponent_non_demo_active_time_seconds =
+        opponent_denominators.and_then(|denominator| denominator.non_demo_active_time_seconds);
 
-    let stats = rows
-        .into_iter()
+    rows.into_iter()
         .map(|row| StatAggregateResponse {
             key: row.key,
             display_name: row.display_name,
@@ -2103,38 +2093,7 @@ async fn load_stat_aggregates_base(
                 opponent_non_demo_active_time_seconds,
             ),
         })
-        .collect();
-
-    Ok(StatAggregateSetResponse {
-        replay_count: target_denominators.replay_count,
-        player_appearance_count: target_denominators.appearance_count,
-        active_time_seconds: target_denominators.active_time_seconds,
-        non_demo_active_time_seconds: target_denominators.non_demo_active_time_seconds,
-        time_most_back_seconds: target_denominators.time_most_back_seconds,
-        time_most_forward_seconds: target_denominators.time_most_forward_seconds,
-        teammate_appearance_count: teammate_denominators
-            .as_ref()
-            .and_then(|denominator| denominator.appearance_count),
-        teammate_active_time_seconds,
-        teammate_non_demo_active_time_seconds,
-        teammate_time_most_back_seconds,
-        teammate_time_most_forward_seconds,
-        opponent_appearance_count: opponent_denominators
-            .as_ref()
-            .and_then(|denominator| denominator.appearance_count),
-        opponent_active_time_seconds,
-        opponent_non_demo_active_time_seconds,
-        opponent_time_most_back_seconds,
-        opponent_time_most_forward_seconds,
-        rotation_duration_bucket_seconds: ROTATION_DURATION_BUCKET_SECONDS,
-        rotation_duration_histogram,
-        teammate_rotation_duration_histogram,
-        opponent_rotation_duration_histogram,
-        touch_breakdown,
-        stats,
-        groups: Vec::new(),
-        groups_truncated: None,
-    })
+        .collect()
 }
 
 fn should_include_touch_breakdown(filters: &StatAggregateFilters) -> bool {
@@ -2163,6 +2122,509 @@ async fn load_stat_aggregate_groups(
 const PLAYLIST_GROUP_CONCURRENCY: usize = 4;
 
 async fn load_playlist_stat_aggregate_groups(
+    pool: &sqlx::PgPool,
+    filters: &StatAggregateFilters,
+) -> Result<Vec<StatAggregateGroupResponse>, sqlx::Error> {
+    if filters.materialized_stat_counts && filters.kickoff_spawn.is_empty() {
+        load_playlist_stat_aggregate_groups_materialized(pool, filters).await
+    } else {
+        load_playlist_stat_aggregate_groups_fanout(pool, filters).await
+    }
+}
+
+struct PlaylistGroupDenominators {
+    playlist: String,
+    latest_seen_at: Option<DateTime<Utc>>,
+    target: StatDenominators,
+    teammates: Option<StatDenominators>,
+    opponents: Option<StatDenominators>,
+}
+
+async fn load_playlist_stat_aggregate_groups_materialized(
+    pool: &sqlx::PgPool,
+    filters: &StatAggregateFilters,
+) -> Result<Vec<StatAggregateGroupResponse>, sqlx::Error> {
+    let (playlists, mut stats_by_playlist) = tokio::try_join!(
+        load_playlist_group_denominators(pool, filters),
+        load_playlist_group_stat_counts(pool, filters),
+    )?;
+
+    let include_cohorts = filters.player.is_some() && filters.include_teammates;
+    let limit = filters.limit as usize;
+
+    Ok(playlists
+        .into_iter()
+        .map(|group| {
+            let mut rows = stats_by_playlist
+                .remove(&group.playlist)
+                .unwrap_or_default();
+            if include_cohorts {
+                rows.sort_by(|a, b| {
+                    let a_max = a
+                        .event_count
+                        .max(a.teammate_event_count)
+                        .max(a.opponent_event_count);
+                    let b_max = b
+                        .event_count
+                        .max(b.teammate_event_count)
+                        .max(b.opponent_event_count);
+                    b_max
+                        .cmp(&a_max)
+                        .then_with(|| a.category.cmp(&b.category))
+                        .then_with(|| a.display_name.cmp(&b.display_name))
+                        .then_with(|| a.key.cmp(&b.key))
+                });
+            } else {
+                rows.sort_by(|a, b| {
+                    b.event_count
+                        .cmp(&a.event_count)
+                        .then_with(|| a.category.cmp(&b.category))
+                        .then_with(|| a.display_name.cmp(&b.display_name))
+                        .then_with(|| a.key.cmp(&b.key))
+                });
+            }
+            rows.truncate(limit);
+
+            let stats = build_stat_aggregate_responses(
+                rows,
+                &group.target,
+                group.teammates.as_ref(),
+                group.opponents.as_ref(),
+            );
+
+            StatAggregateGroupResponse {
+                group_by: "playlist".to_owned(),
+                player: None,
+                display_name: playlist_label(&group.playlist),
+                key: group.playlist,
+                replay_count: group.target.replay_count,
+                player_appearance_count: group.target.appearance_count,
+                active_time_seconds: group.target.active_time_seconds,
+                non_demo_active_time_seconds: group.target.non_demo_active_time_seconds,
+                time_most_back_seconds: group.target.time_most_back_seconds,
+                time_most_forward_seconds: group.target.time_most_forward_seconds,
+                teammate_appearance_count: group
+                    .teammates
+                    .as_ref()
+                    .and_then(|denominator| denominator.appearance_count),
+                teammate_active_time_seconds: group
+                    .teammates
+                    .as_ref()
+                    .and_then(|denominator| denominator.active_time_seconds),
+                teammate_non_demo_active_time_seconds: group
+                    .teammates
+                    .as_ref()
+                    .and_then(|denominator| denominator.non_demo_active_time_seconds),
+                teammate_time_most_back_seconds: group
+                    .teammates
+                    .as_ref()
+                    .and_then(|denominator| denominator.time_most_back_seconds),
+                teammate_time_most_forward_seconds: group
+                    .teammates
+                    .as_ref()
+                    .and_then(|denominator| denominator.time_most_forward_seconds),
+                opponent_appearance_count: group
+                    .opponents
+                    .as_ref()
+                    .and_then(|denominator| denominator.appearance_count),
+                opponent_active_time_seconds: group
+                    .opponents
+                    .as_ref()
+                    .and_then(|denominator| denominator.active_time_seconds),
+                opponent_non_demo_active_time_seconds: group
+                    .opponents
+                    .as_ref()
+                    .and_then(|denominator| denominator.non_demo_active_time_seconds),
+                opponent_time_most_back_seconds: group
+                    .opponents
+                    .as_ref()
+                    .and_then(|denominator| denominator.time_most_back_seconds),
+                opponent_time_most_forward_seconds: group
+                    .opponents
+                    .as_ref()
+                    .and_then(|denominator| denominator.time_most_forward_seconds),
+                // Win/loss credits a single team, which a playlist grouping doesn't have.
+                win_count: None,
+                loss_count: None,
+                stats,
+            }
+        })
+        .collect())
+}
+
+fn build_playlist_group_denominators_query<'a>(
+    filters: &'a StatAggregateFilters,
+) -> QueryBuilder<'a, Postgres> {
+    if filters.player.is_some() {
+        let mut query = QueryBuilder::<Postgres>::new(
+            r#"
+            WITH target_appearances AS MATERIALIZED (
+                SELECT
+                    rp.id,
+                    rp.replay_id,
+                    rp.team,
+                    COALESCE(r.replay_date, r.created_at) AS seen_at,
+            "#,
+        );
+        push_playlist_group_key_expression(&mut query, "r");
+        query.push(
+            r#" AS playlist,
+                    rp.active_time_seconds,
+                    rp.time_demolished_seconds,
+                    rp.time_most_back_seconds,
+                    rp.time_most_forward_seconds
+                FROM replay_players rp
+                JOIN replays r ON r.id = rp.replay_id
+            "#,
+        );
+        append_target_player_filters(&mut query, filters);
+        query.push(
+            r#"
+            ),
+            filtered_appearances AS MATERIALIZED (
+                SELECT *
+                FROM target_appearances
+                WHERE playlist IS NOT NULL
+            )
+            "#,
+        );
+        if filters.include_teammates {
+            query.push(
+                r#"
+                ,
+                cohort_appearances AS (
+                    SELECT DISTINCT
+                        target.playlist,
+                "#,
+            );
+            push_roster_cohort_case_expression(&mut query, "actor", "target", PLURAL_COHORT_LABELS);
+            query.push(
+                r#" AS cohort,
+                        actor.id,
+                        actor.replay_id,
+                        target.seen_at,
+                        actor.active_time_seconds,
+                        actor.time_demolished_seconds,
+                        actor.time_most_back_seconds,
+                        actor.time_most_forward_seconds
+                    FROM filtered_appearances target
+                    JOIN replay_players actor
+                      ON actor.replay_id = target.replay_id
+                )
+                SELECT
+                    playlist,
+                    cohort,
+                    COUNT(DISTINCT replay_id) AS replay_count,
+                    COUNT(*) AS appearance_count,
+                    SUM(active_time_seconds) AS active_time_seconds,
+                    SUM(GREATEST(active_time_seconds - COALESCE(time_demolished_seconds, 0.0), 0.0)) AS non_demo_active_time_seconds,
+                    SUM(time_most_back_seconds) AS time_most_back_seconds,
+                    SUM(time_most_forward_seconds) AS time_most_forward_seconds,
+                    MAX(seen_at) AS latest_seen_at
+                FROM cohort_appearances
+                WHERE cohort IS NOT NULL
+                GROUP BY playlist, cohort
+                "#,
+            );
+        } else {
+            query.push(
+                r#"
+                SELECT
+                    playlist,
+                    'player'::text AS cohort,
+                    COUNT(DISTINCT replay_id) AS replay_count,
+                    COUNT(*) AS appearance_count,
+                    SUM(active_time_seconds) AS active_time_seconds,
+                    SUM(GREATEST(active_time_seconds - COALESCE(time_demolished_seconds, 0.0), 0.0)) AS non_demo_active_time_seconds,
+                    SUM(time_most_back_seconds) AS time_most_back_seconds,
+                    SUM(time_most_forward_seconds) AS time_most_forward_seconds,
+                    MAX(seen_at) AS latest_seen_at
+                FROM filtered_appearances
+                GROUP BY playlist
+                "#,
+            );
+        }
+        query
+    } else {
+        let mut query = QueryBuilder::<Postgres>::new(
+            r#"
+            WITH replay_playlists AS MATERIALIZED (
+                SELECT
+                    r.id AS replay_id,
+                    COALESCE(r.replay_date, r.created_at) AS seen_at,
+            "#,
+        );
+        push_playlist_group_key_expression(&mut query, "r");
+        query.push(
+            r#" AS playlist
+                FROM replays r
+                WHERE r.canonical_analysis_run_id IS NOT NULL
+            "#,
+        );
+        append_replay_filters(&mut query, filters, "r");
+        query.push(
+            r#"
+            )
+            SELECT
+                rp_list.playlist,
+                'player'::text AS cohort,
+                COUNT(DISTINCT rp_list.replay_id) AS replay_count,
+                NULL::bigint AS appearance_count,
+                NULL::double precision AS active_time_seconds,
+                NULL::double precision AS non_demo_active_time_seconds,
+                SUM(rp.time_most_back_seconds) AS time_most_back_seconds,
+                SUM(rp.time_most_forward_seconds) AS time_most_forward_seconds,
+                MAX(rp_list.seen_at) AS latest_seen_at
+            FROM replay_playlists rp_list
+            LEFT JOIN replay_players rp ON rp.replay_id = rp_list.replay_id
+            WHERE rp_list.playlist IS NOT NULL
+            GROUP BY rp_list.playlist
+            "#,
+        );
+        query
+    }
+}
+
+async fn load_playlist_group_denominators(
+    pool: &sqlx::PgPool,
+    filters: &StatAggregateFilters,
+) -> Result<Vec<PlaylistGroupDenominators>, sqlx::Error> {
+    let mut query = build_playlist_group_denominators_query(filters);
+    let rows = query.build().fetch_all(pool).await?;
+
+    let include_cohorts = filters.player.is_some() && filters.include_teammates;
+    let mut by_playlist: HashMap<String, PlaylistGroupDenominators> = HashMap::new();
+    for row in rows {
+        let playlist: String = row.try_get("playlist")?;
+        let cohort: String = row.try_get("cohort")?;
+        let denominators = stat_denominators_from_row(&row)?;
+        let latest_seen_at: Option<DateTime<Utc>> = row.try_get("latest_seen_at")?;
+        let entry =
+            by_playlist
+                .entry(playlist.clone())
+                .or_insert_with(|| PlaylistGroupDenominators {
+                    playlist,
+                    latest_seen_at: None,
+                    target: StatDenominators::empty_player_cohort(),
+                    teammates: include_cohorts.then(StatDenominators::empty_player_cohort),
+                    opponents: include_cohorts.then(StatDenominators::empty_player_cohort),
+                });
+        match cohort.as_str() {
+            "player" => {
+                entry.target = denominators;
+                entry.latest_seen_at = latest_seen_at;
+            }
+            "teammates" => {
+                entry.teammates = Some(denominators);
+            }
+            "opponents" => {
+                entry.opponents = Some(denominators);
+            }
+            _ => {}
+        }
+    }
+
+    let mut groups: Vec<PlaylistGroupDenominators> = by_playlist.into_values().collect();
+    groups.sort_by(|a, b| {
+        b.target
+            .replay_count
+            .cmp(&a.target.replay_count)
+            .then_with(|| b.latest_seen_at.cmp(&a.latest_seen_at))
+            .then_with(|| a.playlist.cmp(&b.playlist))
+    });
+    Ok(groups)
+}
+
+fn build_playlist_group_stat_counts_query<'a>(
+    filters: &'a StatAggregateFilters,
+) -> QueryBuilder<'a, Postgres> {
+    if let Some(player) = filters.player.as_ref() {
+        let mut query = QueryBuilder::<Postgres>::new(
+            r#"
+            WITH target_appearances AS MATERIALIZED (
+                SELECT DISTINCT
+                    rp.replay_id,
+                    rp.team AS target_team,
+                    r.canonical_analysis_run_id AS run_id,
+            "#,
+        );
+        push_playlist_group_key_expression(&mut query, "r");
+        query.push(
+            r#" AS playlist
+                FROM replay_players rp
+                JOIN replays r ON r.id = rp.replay_id
+            "#,
+        );
+        append_target_player_filters(&mut query, filters);
+        query.push(
+            r#"
+                  AND r.canonical_analysis_run_id IS NOT NULL
+            ),
+            cohort_counts AS (
+                SELECT
+                    ta.playlist,
+            "#,
+        );
+        if filters.include_teammates {
+            push_player_cohort_case_expression(
+                &mut query,
+                "counts",
+                "ta.target_team",
+                player,
+                PLURAL_COHORT_LABELS,
+            );
+            query.push(
+                r#" AS cohort,
+                    counts.event_type_id,
+                    counts.event_count
+                FROM target_appearances ta
+                JOIN player_replay_event_counts counts
+                  ON counts.replay_id = ta.replay_id
+                 AND counts.analysis_run_id = ta.run_id
+                WHERE ta.playlist IS NOT NULL
+            )
+            SELECT
+                cc.playlist,
+                cc.cohort,
+                et.key,
+                et.display_name,
+                et.category,
+                SUM(cc.event_count)::bigint AS event_count
+            FROM cohort_counts cc
+            JOIN event_types et ON et.id = cc.event_type_id
+            WHERE cc.cohort IS NOT NULL
+            "#,
+            );
+        } else {
+            query.push(
+                r#"'player'::text AS cohort,
+                    counts.event_type_id,
+                    counts.event_count
+                FROM target_appearances ta
+                JOIN player_replay_event_counts counts
+                  ON counts.replay_id = ta.replay_id
+                 AND counts.analysis_run_id = ta.run_id
+                 AND counts.platform = "#,
+            );
+            query.push_bind(&player.platform);
+            query.push(" AND counts.platform_player_id = ");
+            query.push_bind(&player.platform_player_id);
+            query.push(
+                r#"
+                WHERE ta.playlist IS NOT NULL
+            )
+            SELECT
+                cc.playlist,
+                cc.cohort,
+                et.key,
+                et.display_name,
+                et.category,
+                SUM(cc.event_count)::bigint AS event_count
+            FROM cohort_counts cc
+            JOIN event_types et ON et.id = cc.event_type_id
+            WHERE TRUE
+            "#,
+            );
+        }
+        if !filters.stat_terms.is_empty() {
+            query.push(" AND (");
+            append_stat_term_predicate(&mut query, "et", &filters.stat_terms);
+            query.push(")");
+        }
+        query.push(
+            r#"
+            GROUP BY cc.playlist, cc.cohort, et.key, et.display_name, et.category
+            "#,
+        );
+        query
+    } else {
+        let mut query = QueryBuilder::<Postgres>::new(
+            r#"
+            WITH replay_playlists AS MATERIALIZED (
+                SELECT
+                    r.id AS replay_id,
+                    r.canonical_analysis_run_id AS run_id,
+            "#,
+        );
+        push_playlist_group_key_expression(&mut query, "r");
+        query.push(
+            r#" AS playlist
+                FROM replays r
+                WHERE r.canonical_analysis_run_id IS NOT NULL
+            "#,
+        );
+        append_replay_filters(&mut query, filters, "r");
+        query.push(
+            r#"
+            )
+            SELECT
+                rp_list.playlist,
+                'player'::text AS cohort,
+                et.key,
+                et.display_name,
+                et.category,
+                COUNT(*) AS event_count
+            FROM replay_playlists rp_list
+            JOIN play_events event
+              ON event.replay_id = rp_list.replay_id
+             AND event.analysis_run_id = rp_list.run_id
+            "#,
+        );
+        append_user_facing_stat_event_join_filter(&mut query, "event");
+        append_stat_term_event_filter(&mut query, "event", &filters.stat_terms);
+        query.push(
+            r#"
+            JOIN event_types et ON et.id = event.event_type_id
+            WHERE rp_list.playlist IS NOT NULL
+            GROUP BY rp_list.playlist, et.key, et.display_name, et.category
+            "#,
+        );
+        query
+    }
+}
+
+async fn load_playlist_group_stat_counts(
+    pool: &sqlx::PgPool,
+    filters: &StatAggregateFilters,
+) -> Result<HashMap<String, Vec<StatCountRow>>, sqlx::Error> {
+    let mut query = build_playlist_group_stat_counts_query(filters);
+    let rows = query.build().fetch_all(pool).await?;
+
+    let mut by_playlist_and_key: HashMap<String, HashMap<String, StatCountRow>> = HashMap::new();
+    for row in rows {
+        let playlist: String = row.try_get("playlist")?;
+        let cohort: String = row.try_get("cohort")?;
+        let key: String = row.try_get("key")?;
+        let display_name: String = row.try_get("display_name")?;
+        let category: String = row.try_get("category")?;
+        let count = row.try_get::<i64, _>("event_count")?.max(0) as u64;
+        let entry = by_playlist_and_key
+            .entry(playlist)
+            .or_default()
+            .entry(key.clone())
+            .or_insert_with(|| StatCountRow {
+                key,
+                display_name,
+                category,
+                event_count: 0,
+                teammate_event_count: 0,
+                opponent_event_count: 0,
+            });
+        match cohort.as_str() {
+            "player" => entry.event_count += count,
+            "teammates" => entry.teammate_event_count += count,
+            "opponents" => entry.opponent_event_count += count,
+            _ => {}
+        }
+    }
+
+    Ok(by_playlist_and_key
+        .into_iter()
+        .map(|(playlist, rows_by_key)| (playlist, rows_by_key.into_values().collect()))
+        .collect())
+}
+
+async fn load_playlist_stat_aggregate_groups_fanout(
     pool: &sqlx::PgPool,
     filters: &StatAggregateFilters,
 ) -> Result<Vec<StatAggregateGroupResponse>, sqlx::Error> {
@@ -2783,6 +3245,12 @@ async fn load_target_denominators(
         query.build().fetch_one(pool).await?
     };
 
+    stat_denominators_from_row(&row)
+}
+
+fn stat_denominators_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<StatDenominators, sqlx::Error> {
     let replay_count: i64 = row.try_get("replay_count")?;
     let appearance_count: Option<i64> = row.try_get("appearance_count")?;
     Ok(StatDenominators {
@@ -2797,13 +3265,12 @@ async fn load_target_denominators(
     })
 }
 
-async fn load_teammate_denominators(
-    pool: &sqlx::PgPool,
-    filters: &StatAggregateFilters,
-) -> Result<StatDenominators, sqlx::Error> {
+fn build_player_cohort_denominators_query<'a>(
+    filters: &'a StatAggregateFilters,
+) -> QueryBuilder<'a, Postgres> {
     let mut query = QueryBuilder::<Postgres>::new(
         r#"
-        WITH target_appearances AS (
+        WITH target_appearances AS MATERIALIZED (
             SELECT rp.id, rp.replay_id, rp.team
             FROM replay_players rp
             JOIN replays r ON r.id = rp.replay_id
@@ -2813,101 +3280,65 @@ async fn load_teammate_denominators(
     query.push(
         r#"
         ),
-        teammate_appearances AS (
+        cohort_appearances AS (
             SELECT DISTINCT
-                teammate.id,
-                teammate.replay_id,
-                teammate.active_time_seconds,
-                teammate.time_demolished_seconds,
-                teammate.time_most_back_seconds,
-                teammate.time_most_forward_seconds
+                "#,
+    );
+    push_roster_cohort_case_expression(&mut query, "actor", "target", PLURAL_COHORT_LABELS);
+    query.push(
+        r#" AS cohort,
+                actor.id,
+                actor.replay_id,
+                actor.active_time_seconds,
+                actor.time_demolished_seconds,
+                actor.time_most_back_seconds,
+                actor.time_most_forward_seconds
             FROM target_appearances target
-            JOIN replay_players teammate
-              ON teammate.replay_id = target.replay_id
-             AND teammate.team = target.team
-             AND teammate.id <> target.id
+            JOIN replay_players actor
+              ON actor.replay_id = target.replay_id
         )
         SELECT
+            cohort,
             COUNT(DISTINCT replay_id) AS replay_count,
             COUNT(*) AS appearance_count,
             SUM(active_time_seconds) AS active_time_seconds,
             SUM(GREATEST(active_time_seconds - COALESCE(time_demolished_seconds, 0.0), 0.0)) AS non_demo_active_time_seconds,
             SUM(time_most_back_seconds) AS time_most_back_seconds,
             SUM(time_most_forward_seconds) AS time_most_forward_seconds
-        FROM teammate_appearances
+        FROM cohort_appearances
+        WHERE cohort IS NOT NULL
+        GROUP BY cohort
         "#,
     );
-
-    let row = query.build().fetch_one(pool).await?;
-    let replay_count: i64 = row.try_get("replay_count")?;
-    let appearance_count: Option<i64> = row.try_get("appearance_count")?;
-    Ok(StatDenominators {
-        replay_count: replay_count.max(0) as u64,
-        appearance_count: appearance_count.map(|count| count.max(0) as u64),
-        active_time_seconds: finite_nonnegative(row.try_get("active_time_seconds")?),
-        non_demo_active_time_seconds: finite_nonnegative(
-            row.try_get("non_demo_active_time_seconds")?,
-        ),
-        time_most_back_seconds: finite_nonnegative(row.try_get("time_most_back_seconds")?),
-        time_most_forward_seconds: finite_nonnegative(row.try_get("time_most_forward_seconds")?),
-    })
+    query
 }
 
-async fn load_opponent_denominators(
+async fn load_player_cohort_denominators(
     pool: &sqlx::PgPool,
     filters: &StatAggregateFilters,
-) -> Result<StatDenominators, sqlx::Error> {
-    let mut query = QueryBuilder::<Postgres>::new(
-        r#"
-        WITH target_appearances AS (
-            SELECT rp.id, rp.replay_id, rp.team
-            FROM replay_players rp
-            JOIN replays r ON r.id = rp.replay_id
-        "#,
-    );
-    append_target_player_filters(&mut query, filters);
-    query.push(
-        r#"
-        ),
-        opponent_appearances AS (
-            SELECT DISTINCT
-                opponent.id,
-                opponent.replay_id,
-                opponent.active_time_seconds,
-                opponent.time_demolished_seconds,
-                opponent.time_most_back_seconds,
-                opponent.time_most_forward_seconds
-            FROM target_appearances target
-            JOIN replay_players opponent
-              ON opponent.replay_id = target.replay_id
-             AND opponent.team IS NOT NULL
-             AND target.team IS NOT NULL
-             AND opponent.team <> target.team
-        )
-        SELECT
-            COUNT(DISTINCT replay_id) AS replay_count,
-            COUNT(*) AS appearance_count,
-            SUM(active_time_seconds) AS active_time_seconds,
-            SUM(GREATEST(active_time_seconds - COALESCE(time_demolished_seconds, 0.0), 0.0)) AS non_demo_active_time_seconds,
-            SUM(time_most_back_seconds) AS time_most_back_seconds,
-            SUM(time_most_forward_seconds) AS time_most_forward_seconds
-        FROM opponent_appearances
-        "#,
-    );
+) -> Result<(StatDenominators, StatDenominators, StatDenominators), sqlx::Error> {
+    let mut query = build_player_cohort_denominators_query(filters);
+    let rows = query.build().fetch_all(pool).await?;
 
-    let row = query.build().fetch_one(pool).await?;
-    let replay_count: i64 = row.try_get("replay_count")?;
-    let appearance_count: Option<i64> = row.try_get("appearance_count")?;
-    Ok(StatDenominators {
-        replay_count: replay_count.max(0) as u64,
-        appearance_count: appearance_count.map(|count| count.max(0) as u64),
-        active_time_seconds: finite_nonnegative(row.try_get("active_time_seconds")?),
-        non_demo_active_time_seconds: finite_nonnegative(
-            row.try_get("non_demo_active_time_seconds")?,
-        ),
-        time_most_back_seconds: finite_nonnegative(row.try_get("time_most_back_seconds")?),
-        time_most_forward_seconds: finite_nonnegative(row.try_get("time_most_forward_seconds")?),
-    })
+    let mut player = None;
+    let mut teammates = None;
+    let mut opponents = None;
+    for row in &rows {
+        let cohort: String = row.try_get("cohort")?;
+        let denominators = stat_denominators_from_row(row)?;
+        match cohort.as_str() {
+            "player" => player = Some(denominators),
+            "teammates" => teammates = Some(denominators),
+            "opponents" => opponents = Some(denominators),
+            _ => {}
+        }
+    }
+
+    Ok((
+        player.unwrap_or_else(StatDenominators::empty_player_cohort),
+        teammates.unwrap_or_else(StatDenominators::empty_player_cohort),
+        opponents.unwrap_or_else(StatDenominators::empty_player_cohort),
+    ))
 }
 
 /// Buckets the target player's first-man stint durations from the materialized
@@ -2952,21 +3383,17 @@ async fn load_rotation_duration_histogram_materialized(
         .collect()
 }
 
-/// Buckets the target player's teammates' first-man stint durations from the
-/// materialized table: the target's (replay, team) appearances joined to
-/// co-players' stints in those replays.
-async fn load_teammate_rotation_duration_histogram_materialized(
-    pool: &sqlx::PgPool,
-    filters: &StatAggregateFilters,
-) -> Result<Vec<RotationDurationBucketResponse>, sqlx::Error> {
+fn build_player_cohort_rotation_duration_histograms_query<'a>(
+    filters: &'a StatAggregateFilters,
+) -> QueryBuilder<'a, Postgres> {
     let player = filters
         .player
         .as_ref()
-        .expect("materialized teammate rotation histogram requires a player");
+        .expect("materialized cohort rotation histograms require a player");
     let mut query = QueryBuilder::<Postgres>::new(
         r#"
         WITH target_appearances AS MATERIALIZED (
-            SELECT rp.replay_id, rp.team, r.canonical_analysis_run_id AS run_id
+            SELECT DISTINCT rp.replay_id, rp.team, r.canonical_analysis_run_id AS run_id
             FROM replay_players rp
             JOIN replays r ON r.id = rp.replay_id
         "#,
@@ -2974,75 +3401,79 @@ async fn load_teammate_rotation_duration_histogram_materialized(
     append_target_player_filters(&mut query, filters);
     query.push(
         r#"
+              AND r.canonical_analysis_run_id IS NOT NULL
+        ),
+        cohort_stints AS (
+            SELECT
+                "#,
+    );
+    push_player_cohort_case_expression(
+        &mut query,
+        "stint",
+        "appearance.team",
+        player,
+        PLURAL_COHORT_LABELS,
+    );
+    query.push(
+        r#" AS cohort,
+                stint.duration_seconds
+            FROM target_appearances appearance
+            JOIN player_replay_first_man_stints stint
+              ON stint.replay_id = appearance.replay_id
+             AND stint.analysis_run_id = appearance.run_id
         )
-        SELECT floor(stint.duration_seconds / "#,
+        SELECT
+            cohort,
+            floor(duration_seconds / "#,
     );
     query.push_bind(ROTATION_DURATION_BUCKET_SECONDS);
     query.push(") * ");
     query.push_bind(ROTATION_DURATION_BUCKET_SECONDS);
     query.push(
-        r#" AS bucket_start_seconds, COUNT(*) AS count
-        FROM target_appearances appearance
-        JOIN player_replay_first_man_stints stint
-          ON stint.replay_id = appearance.replay_id
-         AND stint.analysis_run_id = appearance.run_id
-         AND stint.team = appearance.team
-         AND NOT (
-            stint.platform = "#,
-    );
-    query.push_bind(&player.platform);
-    query.push(" AND stint.platform_player_id = ");
-    query.push_bind(&player.platform_player_id);
-    query.push(
-        r#")
-        GROUP BY bucket_start_seconds
-        ORDER BY bucket_start_seconds
+        r#" AS bucket_start_seconds,
+            COUNT(*) AS count
+        FROM cohort_stints
+        WHERE cohort IS NOT NULL
+        GROUP BY cohort, bucket_start_seconds
+        ORDER BY cohort, bucket_start_seconds
         "#,
     );
-    let rows = query.build().fetch_all(pool).await?;
-    rows.into_iter()
-        .map(rotation_duration_bucket_row_from_db)
-        .collect()
+    query
 }
 
-async fn load_opponent_rotation_duration_histogram_materialized(
+/// Buckets player, teammate, and opponent first-man stint durations from the
+/// materialized `player_replay_first_man_stints` table in a single cohort-grouped
+/// scan.
+#[allow(clippy::type_complexity)]
+async fn load_player_cohort_rotation_duration_histograms_materialized(
     pool: &sqlx::PgPool,
     filters: &StatAggregateFilters,
-) -> Result<Vec<RotationDurationBucketResponse>, sqlx::Error> {
-    let mut query = QueryBuilder::<Postgres>::new(
-        r#"
-        WITH target_appearances AS MATERIALIZED (
-            SELECT rp.replay_id, rp.team, r.canonical_analysis_run_id AS run_id
-            FROM replay_players rp
-            JOIN replays r ON r.id = rp.replay_id
-        "#,
-    );
-    append_target_player_filters(&mut query, filters);
-    query.push(
-        r#"
-        )
-        SELECT floor(stint.duration_seconds / "#,
-    );
-    query.push_bind(ROTATION_DURATION_BUCKET_SECONDS);
-    query.push(") * ");
-    query.push_bind(ROTATION_DURATION_BUCKET_SECONDS);
-    query.push(
-        r#" AS bucket_start_seconds, COUNT(*) AS count
-        FROM target_appearances appearance
-        JOIN player_replay_first_man_stints stint
-          ON stint.replay_id = appearance.replay_id
-         AND stint.analysis_run_id = appearance.run_id
-         AND stint.team IS NOT NULL
-         AND appearance.team IS NOT NULL
-         AND stint.team <> appearance.team
-        GROUP BY bucket_start_seconds
-        ORDER BY bucket_start_seconds
-        "#,
-    );
+) -> Result<
+    (
+        Vec<RotationDurationBucketResponse>,
+        Vec<RotationDurationBucketResponse>,
+        Vec<RotationDurationBucketResponse>,
+    ),
+    sqlx::Error,
+> {
+    let mut query = build_player_cohort_rotation_duration_histograms_query(filters);
     let rows = query.build().fetch_all(pool).await?;
-    rows.into_iter()
-        .map(rotation_duration_bucket_row_from_db)
-        .collect()
+
+    let mut player_histogram = Vec::new();
+    let mut teammate_histogram = Vec::new();
+    let mut opponent_histogram = Vec::new();
+    for row in rows {
+        let cohort: String = row.try_get("cohort")?;
+        let bucket = rotation_duration_bucket_row_from_db(row)?;
+        match cohort.as_str() {
+            "player" => player_histogram.push(bucket),
+            "teammates" => teammate_histogram.push(bucket),
+            "opponents" => opponent_histogram.push(bucket),
+            _ => {}
+        }
+    }
+
+    Ok((player_histogram, teammate_histogram, opponent_histogram))
 }
 
 async fn load_rotation_duration_histogram(
@@ -3349,41 +3780,30 @@ async fn load_touch_aggregate_breakdown_materialized(
         r#"
         ),
         cohort_breakdowns AS MATERIALIZED (
-            SELECT 'player'::text AS cohort, touch.dimension, touch.value, touch.touch_count, touch.advance_distance
-            FROM target_appearances appearance
-            JOIN player_replay_touch_breakdowns touch
-              ON touch.replay_id = appearance.replay_id
-             AND touch.analysis_run_id = appearance.run_id
-             AND touch.platform = "#,
+            SELECT classified.cohort, classified.dimension, classified.value, classified.touch_count, classified.advance_distance
+            FROM (
+                SELECT
+                    "#,
     );
-    query.push_bind(&player.platform);
-    query.push(" AND touch.platform_player_id = ");
-    query.push_bind(&player.platform_player_id);
-    query.push(
-        r#"
-            UNION ALL
-            SELECT 'teammates'::text AS cohort, touch.dimension, touch.value, touch.touch_count, touch.advance_distance
-            FROM target_appearances appearance
-            JOIN player_replay_touch_breakdowns touch
-              ON touch.replay_id = appearance.replay_id
-             AND touch.analysis_run_id = appearance.run_id
-             AND touch.team = appearance.team
-             AND NOT (touch.platform = "#,
+    push_player_cohort_case_expression(
+        &mut query,
+        "touch",
+        "appearance.team",
+        player,
+        PLURAL_COHORT_LABELS,
     );
-    query.push_bind(&player.platform);
-    query.push(" AND touch.platform_player_id = ");
-    query.push_bind(&player.platform_player_id);
     query.push(
-        r#")
-            UNION ALL
-            SELECT 'opponents'::text AS cohort, touch.dimension, touch.value, touch.touch_count, touch.advance_distance
-            FROM target_appearances appearance
-            JOIN player_replay_touch_breakdowns touch
-              ON touch.replay_id = appearance.replay_id
-             AND touch.analysis_run_id = appearance.run_id
-             AND touch.team IS NOT NULL
-             AND appearance.team IS NOT NULL
-             AND touch.team <> appearance.team
+        r#" AS cohort,
+                    touch.dimension,
+                    touch.value,
+                    touch.touch_count,
+                    touch.advance_distance
+                FROM target_appearances appearance
+                JOIN player_replay_touch_breakdowns touch
+                  ON touch.replay_id = appearance.replay_id
+                 AND touch.analysis_run_id = appearance.run_id
+            ) classified
+            WHERE classified.cohort IS NOT NULL
         ),
         cohort_players AS MATERIALIZED (
             SELECT DISTINCT
@@ -3822,17 +4242,91 @@ async fn load_player_stat_count_rows_materialized(
         .as_ref()
         .expect("materialized player stat counts require a player");
 
-    // The player's matching (replay, type, count) rows, restricted to canonical
-    // runs and the request's replay filters via a `replays` join. This is the
-    // only filtered scan; both target and teammate aggregates derive from it.
+    if filters.include_teammates {
+        // Single join from the target's canonical appearances into
+        // `player_replay_event_counts`, classifying player / teammates /
+        // opponents with one `CASE` expression instead of separate cohort joins.
+        let mut query = QueryBuilder::<Postgres>::new(
+            r#"
+            WITH target_appearances AS MATERIALIZED (
+                SELECT DISTINCT
+                    rp.replay_id,
+                    rp.team AS target_team,
+                    r.canonical_analysis_run_id AS run_id
+                FROM replay_players rp
+                JOIN replays r ON r.id = rp.replay_id
+            "#,
+        );
+        append_target_player_filters(&mut query, filters);
+        query.push(
+            r#"
+                  AND r.canonical_analysis_run_id IS NOT NULL
+            ),
+            cohort_counts AS (
+                SELECT
+                    "#,
+        );
+        push_player_cohort_case_expression(
+            &mut query,
+            "counts",
+            "appearance.target_team",
+            player,
+            PLURAL_COHORT_LABELS,
+        );
+        query.push(
+            r#" AS cohort,
+                    counts.event_type_id,
+                    counts.event_count
+                FROM target_appearances appearance
+                JOIN player_replay_event_counts counts
+                  ON counts.replay_id = appearance.replay_id
+                 AND counts.analysis_run_id = appearance.run_id
+            ),
+            aggregated AS (
+                SELECT
+                    event_type_id,
+                    COALESCE(SUM(event_count) FILTER (WHERE cohort = 'player'), 0)::bigint AS event_count,
+                    COALESCE(SUM(event_count) FILTER (WHERE cohort = 'teammates'), 0)::bigint AS teammate_event_count,
+                    COALESCE(SUM(event_count) FILTER (WHERE cohort = 'opponents'), 0)::bigint AS opponent_event_count
+                FROM cohort_counts
+                WHERE cohort IS NOT NULL
+                GROUP BY event_type_id
+            )
+            SELECT
+                et.key,
+                et.display_name,
+                et.category,
+                aggregated.event_count,
+                aggregated.teammate_event_count,
+                aggregated.opponent_event_count
+            FROM aggregated
+            JOIN event_types et ON et.id = aggregated.event_type_id
+            "#,
+        );
+        append_materialized_stat_term_filter(&mut query, &filters.stat_terms);
+        query.push(
+            r#"
+            ORDER BY
+                GREATEST(aggregated.event_count, aggregated.teammate_event_count, aggregated.opponent_event_count) DESC,
+                et.category,
+                et.display_name,
+                et.key
+            LIMIT
+            "#,
+        );
+        query.push_bind(i64::from(filters.limit));
+
+        let rows = query.build().fetch_all(pool).await?;
+        return rows.into_iter().map(stat_count_row_from_db).collect();
+    }
+
+    // Single-player counts without teammates/opponents: scan the target's rows directly.
     let mut query = QueryBuilder::<Postgres>::new(
         r#"
-        WITH target_rows AS MATERIALIZED (
+        WITH target_stats AS (
             SELECT
-                counts.replay_id,
-                counts.team,
                 counts.event_type_id,
-                counts.event_count
+                SUM(counts.event_count)::bigint AS event_count
             FROM player_replay_event_counts counts
             JOIN replays r
               ON r.id = counts.replay_id
@@ -3845,105 +4339,26 @@ async fn load_player_stat_count_rows_materialized(
     append_replay_set_filters(&mut query, &filters.replay_set, "r");
     query.push(
         r#"
-        ),
-        target_stats AS (
-            SELECT event_type_id, SUM(event_count) AS event_count
-            FROM target_rows
-            GROUP BY event_type_id
+            GROUP BY counts.event_type_id
         )
+        SELECT
+            et.key,
+            et.display_name,
+            et.category,
+            target_stats.event_count AS event_count,
+            0::bigint AS teammate_event_count,
+            0::bigint AS opponent_event_count
+        FROM target_stats
+        JOIN event_types et ON et.id = target_stats.event_type_id
         "#,
     );
-
-    if filters.include_teammates {
-        // Co-players sharing the target's replay, split into same-team and
-        // opponent cohorts. These are pooled player-appearance totals, so their
-        // rates use the pooled cohort active-time denominators loaded above.
-        query.push(
-            r#"
-            ,
-            target_appearances AS (
-                SELECT DISTINCT replay_id, team FROM target_rows
-            ),
-            teammate_stats AS (
-                SELECT counts.event_type_id, SUM(counts.event_count) AS event_count
-                FROM target_appearances appearance
-                JOIN player_replay_event_counts counts
-                  ON counts.replay_id = appearance.replay_id
-                 AND counts.team = appearance.team
-                 AND NOT (
-                    counts.platform = "#,
-        );
-        query.push_bind(&player.platform);
-        query.push(" AND counts.platform_player_id = ");
-        query.push_bind(&player.platform_player_id);
-        query.push(
-            r#")
-                GROUP BY counts.event_type_id
-            ),
-            opponent_stats AS (
-                SELECT counts.event_type_id, SUM(counts.event_count) AS event_count
-                FROM target_appearances appearance
-                JOIN player_replay_event_counts counts
-                  ON counts.replay_id = appearance.replay_id
-                 AND counts.team IS NOT NULL
-                 AND appearance.team IS NOT NULL
-                 AND counts.team <> appearance.team
-                GROUP BY counts.event_type_id
-            ),
-            stat_ids AS (
-                SELECT event_type_id FROM target_stats
-                UNION
-                SELECT event_type_id FROM teammate_stats
-                UNION
-                SELECT event_type_id FROM opponent_stats
-            )
-            SELECT
-                et.key,
-                et.display_name,
-                et.category,
-                COALESCE(target_stats.event_count, 0) AS event_count,
-                COALESCE(teammate_stats.event_count, 0) AS teammate_event_count,
-                COALESCE(opponent_stats.event_count, 0) AS opponent_event_count
-            FROM stat_ids
-            LEFT JOIN target_stats ON target_stats.event_type_id = stat_ids.event_type_id
-            LEFT JOIN teammate_stats ON teammate_stats.event_type_id = stat_ids.event_type_id
-            LEFT JOIN opponent_stats ON opponent_stats.event_type_id = stat_ids.event_type_id
-            JOIN event_types et ON et.id = stat_ids.event_type_id
-            "#,
-        );
-        append_materialized_stat_term_filter(&mut query, &filters.stat_terms);
-        query.push(
-            r#"
-            ORDER BY
-                GREATEST(COALESCE(target_stats.event_count, 0), COALESCE(teammate_stats.event_count, 0), COALESCE(opponent_stats.event_count, 0)) DESC,
-                et.category,
-                et.display_name,
-                et.key
-            LIMIT
-            "#,
-        );
-    } else {
-        query.push(
-            r#"
-            SELECT
-                et.key,
-                et.display_name,
-                et.category,
-                target_stats.event_count AS event_count,
-                0::bigint AS teammate_event_count,
-                0::bigint AS opponent_event_count
-            FROM target_stats
-            JOIN event_types et ON et.id = target_stats.event_type_id
-            "#,
-        );
-        append_materialized_stat_term_filter(&mut query, &filters.stat_terms);
-        query.push(
-            r#"
-            ORDER BY target_stats.event_count DESC, et.category, et.display_name, et.key
-            LIMIT
-            "#,
-        );
-    }
+    append_materialized_stat_term_filter(&mut query, &filters.stat_terms);
+    query.push(
+        r#"
+        ORDER BY target_stats.event_count DESC, et.category, et.display_name, et.key
+        LIMIT
+        "#,
+    );
     query.push_bind(i64::from(filters.limit));
 
     let rows = query.build().fetch_all(pool).await?;

@@ -2,6 +2,7 @@ mod admin;
 mod auth;
 mod ballchasing;
 mod campaigns;
+mod cohort_sql;
 mod event_stats;
 mod favorites;
 mod game_outcomes;

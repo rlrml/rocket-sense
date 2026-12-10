@@ -177,3 +177,22 @@ fn player_name_history_query_filters_by_name_and_platform() {
     assert!(sql.contains("LIMIT"));
     assert!(sql.contains("OFFSET"));
 }
+
+#[test]
+fn player_profile_summary_avoids_full_career_array_agg_and_uses_limit_one_fallback() {
+    let identity = PlayerIdentity::new("steam".to_owned(), "76561198000000000".to_owned()).unwrap();
+    let filters = PlayerProfileFilters::default();
+
+    let summary_query = player_profile_summary_query(&identity, &filters);
+    let summary_sql = summary_query.sql();
+    assert!(summary_sql.contains("COUNT(DISTINCT rp.replay_id) AS replay_count"));
+    assert!(summary_sql.contains("MAX(pi.public_display_name) AS public_display_name"));
+    assert!(summary_sql.contains("MAX(pi.current_display_name) AS current_display_name"));
+    assert!(!summary_sql.contains("ARRAY_AGG"));
+
+    let fallback_query = latest_player_name_query(&identity, &filters);
+    let fallback_sql = fallback_query.sql();
+    assert!(fallback_sql.contains("SELECT rp.name"));
+    assert!(fallback_sql.contains("AND rp.name IS NOT NULL"));
+    assert!(fallback_sql.contains("LIMIT 1"));
+}

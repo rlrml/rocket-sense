@@ -507,12 +507,14 @@ fn materialized_boost_query_reconstructs_cohorts_by_replay_and_team() {
     assert!(!sql.contains("replay_boost_tracks"));
 
     // Cohorts reconstructed by (replay, team): self, same-team teammate,
-    // other-team opponent.
-    assert!(sql.contains("'player'::text AS cohort"));
-    assert!(sql.contains("'teammates'::text AS cohort"));
-    assert!(sql.contains("'opponents'::text AS cohort"));
+    // other-team opponent via a single-join CASE expression.
+    assert!(sql.contains("THEN 'player'::text"));
+    assert!(sql.contains("THEN 'teammates'::text"));
+    assert!(sql.contains("THEN 'opponents'::text"));
     assert!(sql.contains("boost.team = ta.target_team"));
     assert!(sql.contains("boost.team <> ta.target_team"));
+    assert!(sql.contains("WHERE classified.cohort IS NOT NULL"));
+    assert!(!sql.contains("UNION ALL"));
     assert!(sql.contains("GROUP BY cohort"));
 }
 
@@ -611,4 +613,94 @@ fn live_touch_breakdown_query_includes_location_dimension() {
     let live = &source[live_start..live_end];
 
     assert!(live.contains("'location' AS dimension"));
+}
+
+#[test]
+fn player_cohort_denominators_query_classifies_all_cohorts_in_one_scan() {
+    let filters = boost_filters_with_player(
+        "player-id=Steam:76561198000000000&include-teammates=true&team-size=2",
+        true,
+    );
+    let builder = build_player_cohort_denominators_query(&filters);
+    let sql = builder.sql();
+
+    assert!(sql.contains("WITH target_appearances AS MATERIALIZED"));
+    assert!(sql.contains("THEN 'player'::text"));
+    assert!(sql.contains("THEN 'teammates'::text"));
+    assert!(sql.contains("THEN 'opponents'::text"));
+    assert!(sql.contains("GROUP BY cohort"));
+    assert!(!sql.contains("UNION ALL"));
+}
+
+#[test]
+fn player_cohort_rotation_histograms_query_scans_first_man_stints_once() {
+    let filters = boost_filters_with_player(
+        "player-id=Steam:76561198000000000&include-teammates=true",
+        true,
+    );
+    let builder = build_player_cohort_rotation_duration_histograms_query(&filters);
+    let sql = builder.sql();
+
+    assert!(sql.contains("JOIN player_replay_first_man_stints stint"));
+    assert!(sql.contains("THEN 'player'::text"));
+    assert!(sql.contains("THEN 'teammates'::text"));
+    assert!(sql.contains("THEN 'opponents'::text"));
+    assert!(sql.contains("GROUP BY cohort, bucket_start_seconds"));
+    assert!(!sql.contains("UNION ALL"));
+}
+
+#[test]
+fn playlist_group_materialized_queries_group_by_playlist_and_cohort() {
+    let player_filters = boost_filters_with_player(
+        "player-id=Steam:76561198000000000&include-teammates=true&group-by=playlist&stat-term=goal",
+        true,
+    );
+    let denom_builder = build_playlist_group_denominators_query(&player_filters);
+    let denom_sql = denom_builder.sql();
+    assert!(denom_sql.contains("AS playlist"));
+    assert!(denom_sql.contains("THEN 'player'::text"));
+    assert!(denom_sql.contains("THEN 'teammates'::text"));
+    assert!(denom_sql.contains("THEN 'opponents'::text"));
+    assert!(denom_sql.contains("GROUP BY playlist, cohort"));
+
+    let counts_builder = build_playlist_group_stat_counts_query(&player_filters);
+    let counts_sql = counts_builder.sql();
+    assert!(counts_sql.contains("JOIN player_replay_event_counts counts"));
+    assert!(counts_sql.contains("THEN 'player'::text"));
+    assert!(counts_sql.contains("THEN 'teammates'::text"));
+    assert!(counts_sql.contains("THEN 'opponents'::text"));
+    assert!(counts_sql.contains("SUM(cc.event_count)::bigint AS event_count"));
+    assert!(counts_sql
+        .contains("GROUP BY cc.playlist, cc.cohort, et.key, et.display_name, et.category"));
+    assert!(!counts_sql.contains("UNION ALL"));
+
+    // Replay-set mode (no player filter) still groups by playlist in SQL.
+    let replay_set_query = StatAggregatesQuery::from_raw_query(Some("group-by=playlist"))
+        .expect("replay-set query should parse");
+    let mut replay_set_filters =
+        StatAggregateFilters::from_query(replay_set_query, None).expect("filters should parse");
+    replay_set_filters.materialized_stat_counts = true;
+
+    let rs_denom_builder = build_playlist_group_denominators_query(&replay_set_filters);
+    assert!(rs_denom_builder.sql().contains("GROUP BY rp_list.playlist"));
+    let rs_counts_builder = build_playlist_group_stat_counts_query(&replay_set_filters);
+    assert!(rs_counts_builder
+        .sql()
+        .contains("GROUP BY rp_list.playlist, et.key, et.display_name, et.category"));
+}
+
+#[test]
+fn materialized_touch_breakdown_avoids_union_all_cohort_fanout() {
+    let source = include_str!("stats.rs");
+    let materialized_start = source
+        .find("async fn load_touch_aggregate_breakdown_materialized")
+        .expect("materialized touch breakdown loader should exist");
+    let materialized_end = source[materialized_start..]
+        .find("fn touch_aggregate_breakdown_from_rows")
+        .map(|offset| materialized_start + offset)
+        .expect("materialized loader should end before row parser");
+    let materialized = &source[materialized_start..materialized_end];
+
+    assert!(materialized.contains("push_player_cohort_case_expression"));
+    assert!(!materialized.contains("UNION ALL"));
 }

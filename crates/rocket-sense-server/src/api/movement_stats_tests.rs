@@ -29,9 +29,11 @@ fn materialized_movement_summary_avoids_play_event_scan() {
     let sql = builder.sql();
 
     assert!(sql.contains("FROM player_replay_movement movement"));
-    assert!(sql.contains("'self'::text AS cohort"));
-    assert!(sql.contains("'teammate'::text AS cohort"));
-    assert!(sql.contains("'opponent'::text AS cohort"));
+    assert!(sql.contains("THEN 'self'::text"));
+    assert!(sql.contains("THEN 'teammate'::text"));
+    assert!(sql.contains("THEN 'opponent'::text"));
+    assert!(sql.contains("WHERE classified.cohort IS NOT NULL"));
+    assert!(!sql.contains("UNION ALL"));
     assert!(!sql.contains("play_events"));
     assert!(!sql.contains("play_event_payloads"));
 }

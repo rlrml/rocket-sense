@@ -39,3 +39,45 @@ fn goal_tag_labels_strip_goal_suffix_and_title_case() {
     assert_eq!(goal_tag_label("kickoff_goal"), "Kickoff");
     assert_eq!(goal_tag_label("weird"), "Weird");
 }
+
+#[test]
+fn player_overview_roster_summary_consolidates_denominators_counters_and_mvp() {
+    let query = PlayerOverviewQuery::from_raw_query(
+        Some("player-id=Steam:76561198000000000&team-size=2"),
+        None,
+    )
+    .expect("player overview query should parse");
+    let builder = build_player_overview_roster_summary_query(&query);
+    let sql = builder.sql();
+
+    assert!(sql.contains("WITH target_appearances AS MATERIALIZED"));
+    assert!(sql.contains("replay_roster AS MATERIALIZED"));
+    assert!(sql.contains("target_team_sizes"));
+    assert!(sql.contains("teammate_appearances"));
+    assert!(sql.contains("opponent_appearances"));
+    assert!(sql.contains("winning_team_stats"));
+    assert!(sql.contains("mvp_summary"));
+    assert!(sql.contains("player_active_time_seconds"));
+    assert!(sql.contains("teammate_score"));
+    assert!(sql.contains("opponent_saves"));
+    assert!(sql.contains("mvp_expected"));
+    assert_eq!(sql.matches("FROM replay_players rp").count(), 1);
+    assert_eq!(sql.matches("JOIN replay_players member").count(), 1);
+}
+
+#[test]
+fn rotation_time_shares_materialized_scans_positioning_table_once() {
+    let query = PlayerOverviewQuery::from_raw_query(
+        Some("player-id=Steam:76561198000000000&team-size=2"),
+        None,
+    )
+    .expect("player overview query should parse");
+    let builder = build_rotation_time_shares_materialized_query(&query);
+    let sql = builder.sql();
+
+    assert!(sql.contains("FROM player_replay_positioning pos"));
+    assert!(sql.contains("behind_ball_seconds"));
+    assert!(sql.contains("level_with_ball_seconds"));
+    assert!(sql.contains("ahead_of_ball_seconds"));
+    assert!(!sql.contains("UNION ALL"));
+}

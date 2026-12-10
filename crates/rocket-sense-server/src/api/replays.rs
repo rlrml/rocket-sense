@@ -954,12 +954,11 @@ pub async fn list_replay_filter_options(
 ) -> Result<Json<ReplayFilterOptionsResponse>, ApiError> {
     let db = require_db(&state)?;
     let viewer_id = viewer.as_ref().map(|user| user.id);
-    let maps = load_replay_filter_options(db, ReplayFilterOptionKind::Map, viewer_id)
-        .await
-        .map_err(ApiError::internal)?;
-    let seasons = load_replay_filter_options(db, ReplayFilterOptionKind::Season, viewer_id)
-        .await
-        .map_err(ApiError::internal)?;
+    let (maps, seasons) = tokio::try_join!(
+        load_replay_filter_options(db, ReplayFilterOptionKind::Map, viewer_id),
+        load_replay_filter_options(db, ReplayFilterOptionKind::Season, viewer_id),
+    )
+    .map_err(ApiError::internal)?;
 
     Ok(Json(ReplayFilterOptionsResponse { maps, seasons }))
 }
@@ -2192,6 +2191,82 @@ fn accumulate_group_boost_tracks(
     replay_duration
 }
 
+const GROUP_BOOST_TOTALS_MATERIALIZED_SQL: &str = r#"
+    WITH group_boost_rows AS MATERIALIZED (
+        SELECT
+            b.replay_id,
+            b.player_subject_id,
+            b.team,
+            r.replay_date,
+            r.created_at,
+            r.duration_seconds AS replay_duration_seconds,
+            b.boost_used,
+            b.boost_used_supersonic,
+            b.boost_amount_weighted_sum,
+            b.tracked_seconds,
+            b.time_empty,
+            b.time_low,
+            b.time_medium,
+            b.time_high,
+            b.time_full,
+            b.time_over
+        FROM replay_group_replays gr
+        JOIN replays r ON r.id = gr.replay_id
+        JOIN player_replay_boost b
+          ON b.replay_id = r.id
+         AND b.analysis_run_id = r.canonical_analysis_run_id
+        WHERE gr.group_id = $1
+          AND r.canonical_analysis_run_id IS NOT NULL
+    ),
+    -- The JSONB path uses the last boost sample time; a player's tracked_seconds
+    -- omits the pre-first-sample stretch, so prefer the replay's own duration.
+    replay_durations AS (
+        SELECT
+            replay_id,
+            COALESCE(MAX(replay_duration_seconds), MAX(tracked_seconds)) AS replay_duration
+        FROM group_boost_rows
+        GROUP BY replay_id
+    ),
+    total_duration AS (
+        SELECT COALESCE(SUM(replay_duration), 0.0) AS duration_seconds
+        FROM replay_durations
+    )
+    SELECT
+        gbr.player_subject_id AS player_id,
+        COALESCE(
+            (ARRAY_AGG(gbr.team = 0 ORDER BY gbr.replay_date DESC NULLS LAST, gbr.created_at DESC)
+                FILTER (WHERE gbr.team IS NOT NULL))[1],
+            false
+        ) AS is_team_0,
+        COALESCE(SUM(gbr.boost_used), 0.0) AS boost_used,
+        COALESCE(SUM(gbr.boost_used_supersonic), 0.0) AS boost_used_supersonic,
+        COALESCE(SUM(gbr.boost_amount_weighted_sum), 0.0) AS boost_amount_weighted_sum,
+        COALESCE(SUM(gbr.tracked_seconds), 0.0) AS tracked_seconds,
+        COALESCE(SUM(gbr.time_empty), 0.0) AS time_empty,
+        COALESCE(SUM(gbr.time_low), 0.0) AS time_low,
+        COALESCE(SUM(gbr.time_medium), 0.0) AS time_medium,
+        COALESCE(SUM(gbr.time_high), 0.0) AS time_high,
+        COALESCE(SUM(gbr.time_full), 0.0) AS time_full,
+        COALESCE(SUM(gbr.time_over), 0.0) AS time_over,
+        (SELECT duration_seconds FROM total_duration) AS duration_seconds
+    FROM group_boost_rows gbr
+    GROUP BY gbr.player_subject_id
+"#;
+
+const GROUP_BOOST_TOTALS_FALLBACK_SQL: &str = r#"
+    SELECT t.tracks AS tracks
+    FROM replay_boost_tracks t
+    JOIN replays r ON r.canonical_analysis_run_id = t.analysis_run_id
+    JOIN replay_group_replays gr ON gr.replay_id = r.id
+    WHERE gr.group_id = $1
+      AND NOT EXISTS (
+          SELECT 1
+          FROM player_replay_boost b
+          WHERE b.replay_id = r.id
+            AND b.analysis_run_id = r.canonical_analysis_run_id
+      )
+"#;
+
 /// Per-player boost totals aggregated across every replay in a group. Empty
 /// when no replay in the group has been processed with boost accumulation
 /// tracks yet.
@@ -2207,23 +2282,61 @@ pub async fn get_replay_group_boost_totals(
             "replay group not found",
         ));
     }
-    let rows = sqlx::query(
-        r#"
-        SELECT t.tracks AS tracks
-        FROM replay_boost_tracks t
-        JOIN replays r ON r.canonical_analysis_run_id = t.analysis_run_id
-        JOIN replay_group_replays gr ON gr.replay_id = r.id
-        WHERE gr.group_id = $1
-        "#,
+    let (materialized_rows, fallback_rows) = tokio::try_join!(
+        sqlx::query(GROUP_BOOST_TOTALS_MATERIALIZED_SQL)
+            .bind(group_id)
+            .fetch_all(db),
+        sqlx::query(GROUP_BOOST_TOTALS_FALLBACK_SQL)
+            .bind(group_id)
+            .fetch_all(db),
     )
-    .bind(group_id)
-    .fetch_all(db)
-    .await
     .map_err(ApiError::internal)?;
 
     let mut accumulators: HashMap<String, GroupBoostAccumulator> = HashMap::new();
     let mut duration_seconds = 0.0_f64;
-    for row in rows {
+
+    if let Some(first) = materialized_rows.first() {
+        duration_seconds += first
+            .try_get::<f64, _>("duration_seconds")
+            .map_err(ApiError::internal)?;
+    }
+    for row in materialized_rows {
+        let player_id: String = row.try_get("player_id").map_err(ApiError::internal)?;
+        let accumulator = accumulators.entry(player_id).or_default();
+        accumulator.is_team_0 = row.try_get("is_team_0").map_err(ApiError::internal)?;
+        accumulator.boost_used += row
+            .try_get::<f64, _>("boost_used")
+            .map_err(ApiError::internal)?;
+        accumulator.boost_used_supersonic += row
+            .try_get::<f64, _>("boost_used_supersonic")
+            .map_err(ApiError::internal)?;
+        accumulator.boost_amount_weighted_sum += row
+            .try_get::<f64, _>("boost_amount_weighted_sum")
+            .map_err(ApiError::internal)?;
+        accumulator.tracked_seconds += row
+            .try_get::<f64, _>("tracked_seconds")
+            .map_err(ApiError::internal)?;
+        accumulator.bands[0] += row
+            .try_get::<f64, _>("time_empty")
+            .map_err(ApiError::internal)?;
+        accumulator.bands[1] += row
+            .try_get::<f64, _>("time_low")
+            .map_err(ApiError::internal)?;
+        accumulator.bands[2] += row
+            .try_get::<f64, _>("time_medium")
+            .map_err(ApiError::internal)?;
+        accumulator.bands[3] += row
+            .try_get::<f64, _>("time_high")
+            .map_err(ApiError::internal)?;
+        accumulator.bands[4] += row
+            .try_get::<f64, _>("time_full")
+            .map_err(ApiError::internal)?;
+        accumulator.bands[5] += row
+            .try_get::<f64, _>("time_over")
+            .map_err(ApiError::internal)?;
+    }
+
+    for row in fallback_rows {
         let SqlxJson(tracks): SqlxJson<BoostTracksResponse> =
             row.try_get("tracks").map_err(ApiError::internal)?;
         duration_seconds += accumulate_group_boost_tracks(&tracks.tracks, &mut accumulators);
