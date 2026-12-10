@@ -32,9 +32,11 @@ fn positioning_summary_query_materialized_splits_cohorts_over_filtered_replays()
 
     // Cohort split read from the materialized positioning table by (replay, team).
     assert!(sql.contains("player_replay_positioning"));
-    assert!(sql.contains("'self'::text AS cohort"));
-    assert!(sql.contains("'teammate'::text AS cohort"));
-    assert!(sql.contains("'opponent'::text AS cohort"));
+    assert!(sql.contains("THEN 'self'::text"));
+    assert!(sql.contains("THEN 'teammate'::text"));
+    assert!(sql.contains("THEN 'opponent'::text"));
+    assert!(sql.contains("WHERE classified.cohort IS NOT NULL"));
+    assert!(!sql.contains("UNION ALL"));
     // Match filters apply through the shared replay-set helper (game-type joins
     // the replays table).
     assert!(sql.contains("target_appearances"));

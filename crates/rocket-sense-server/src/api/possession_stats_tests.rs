@@ -214,9 +214,11 @@ fn materialized_possession_cohort_query_omits_rank_peers() {
     push_materialized_possession_cohorts(&mut builder, &query);
     let sql = builder.sql();
 
-    assert!(sql.contains("'player'::text AS cohort"));
-    assert!(sql.contains("'teammates'::text AS cohort"));
-    assert!(sql.contains("'opponents'::text AS cohort"));
+    assert!(sql.contains("THEN 'player'::text"));
+    assert!(sql.contains("THEN 'teammates'::text"));
+    assert!(sql.contains("THEN 'opponents'::text"));
+    assert!(sql.contains("WHERE classified.cohort IS NOT NULL"));
+    assert!(!sql.contains("UNION ALL"));
     assert!(!sql.contains("'rank_peers' AS cohort"));
     assert!(!sql.contains("rank_tier"));
 }

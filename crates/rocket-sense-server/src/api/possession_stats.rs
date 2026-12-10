@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
+    cohort_sql::{push_materialized_cohort_ctes, PLURAL_COHORT_LABELS},
     event_stats::{count_column, display_label, finite_value},
     query::{parse_bool_filter, QueryParams},
     replay_set::{
@@ -293,55 +294,14 @@ fn push_materialized_possession_cohorts<'a>(
         .player
         .as_ref()
         .expect("materialized requires player");
-    builder.push(
-        r#"
-        WITH target_appearances AS MATERIALIZED (
-            SELECT poss.replay_id, poss.team AS target_team, poss.analysis_run_id AS run_id
-            FROM player_replay_possession poss
-            JOIN replays r ON r.id = poss.replay_id AND r.canonical_analysis_run_id = poss.analysis_run_id
-            WHERE poss.platform = "#,
-    );
-    builder.push_bind(&player.platform);
-    builder.push(" AND poss.platform_player_id = ");
-    builder.push_bind(&player.platform_player_id);
-    append_replay_set_filters(builder, &filters.replay_set, "r");
-    builder.push(
-        r#"
-        ),
-        cohort_rows AS (
-            SELECT 'player'::text AS cohort, poss.*
-            FROM target_appearances ta
-            JOIN player_replay_possession poss
-              ON poss.replay_id = ta.replay_id AND poss.analysis_run_id = ta.run_id
-             AND poss.platform = "#,
-    );
-    builder.push_bind(&player.platform);
-    builder.push(" AND poss.platform_player_id = ");
-    builder.push_bind(&player.platform_player_id);
-    builder.push(
-        r#"
-            UNION ALL
-            SELECT 'teammates'::text AS cohort, poss.*
-            FROM target_appearances ta
-            JOIN player_replay_possession poss
-              ON poss.replay_id = ta.replay_id AND poss.analysis_run_id = ta.run_id
-             AND poss.team = ta.target_team
-             AND NOT (poss.platform = "#,
-    );
-    builder.push_bind(&player.platform);
-    builder.push(" AND poss.platform_player_id = ");
-    builder.push_bind(&player.platform_player_id);
-    builder.push(
-        r#")
-            UNION ALL
-            SELECT 'opponents'::text AS cohort, poss.*
-            FROM target_appearances ta
-            JOIN player_replay_possession poss
-              ON poss.replay_id = ta.replay_id AND poss.analysis_run_id = ta.run_id
-             AND poss.team IS NOT NULL AND ta.target_team IS NOT NULL
-             AND poss.team <> ta.target_team
-        )
-        "#,
+    push_materialized_cohort_ctes(
+        builder,
+        "player_replay_possession",
+        "poss",
+        "cohort_rows",
+        &filters.replay_set,
+        player,
+        PLURAL_COHORT_LABELS,
     );
 }
 

@@ -10,11 +10,10 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
+    cohort_sql::{push_materialized_cohort_ctes, SINGULAR_COHORT_LABELS},
     event_stats::{count_column, finite_value},
     query::QueryParams,
-    replay_set::{
-        append_replay_set_filters, PlayerStatFilter, ReplaySetFilterInput, ReplaySetFilters,
-    },
+    replay_set::{PlayerStatFilter, ReplaySetFilterInput, ReplaySetFilters},
     replays::{require_db, ApiError},
 };
 
@@ -147,60 +146,18 @@ async fn load_movement_summary(
 fn build_movement_summary_query_materialized(
     filters: &MovementStatsQuery,
 ) -> QueryBuilder<'_, Postgres> {
-    let mut query = QueryBuilder::<Postgres>::new(
-        r#"
-        WITH target_appearances AS MATERIALIZED (
-            SELECT movement.replay_id, movement.team AS target_team, movement.analysis_run_id AS run_id
-            FROM player_replay_movement movement
-            JOIN replays r
-              ON r.id = movement.replay_id
-             AND r.canonical_analysis_run_id = movement.analysis_run_id
-            WHERE movement.platform = "#,
+    let mut query = QueryBuilder::<Postgres>::new("");
+    push_materialized_cohort_ctes(
+        &mut query,
+        "player_replay_movement",
+        "movement",
+        "cohort",
+        &filters.replay_set,
+        &filters.player,
+        SINGULAR_COHORT_LABELS,
     );
-    query.push_bind(&filters.player.platform);
-    query.push(" AND movement.platform_player_id = ");
-    query.push_bind(&filters.player.platform_player_id);
-    append_replay_set_filters(&mut query, &filters.replay_set, "r");
     query.push(
         r#"
-        ),
-        cohort AS (
-            SELECT 'self'::text AS cohort, movement.*
-            FROM target_appearances ta
-            JOIN player_replay_movement movement
-              ON movement.replay_id = ta.replay_id
-             AND movement.analysis_run_id = ta.run_id
-             AND movement.platform = "#,
-    );
-    query.push_bind(&filters.player.platform);
-    query.push(" AND movement.platform_player_id = ");
-    query.push_bind(&filters.player.platform_player_id);
-    query.push(
-        r#"
-            UNION ALL
-            SELECT 'teammate'::text AS cohort, movement.*
-            FROM target_appearances ta
-            JOIN player_replay_movement movement
-              ON movement.replay_id = ta.replay_id
-             AND movement.analysis_run_id = ta.run_id
-             AND movement.team = ta.target_team
-             AND NOT (movement.platform = "#,
-    );
-    query.push_bind(&filters.player.platform);
-    query.push(" AND movement.platform_player_id = ");
-    query.push_bind(&filters.player.platform_player_id);
-    query.push(
-        r#")
-            UNION ALL
-            SELECT 'opponent'::text AS cohort, movement.*
-            FROM target_appearances ta
-            JOIN player_replay_movement movement
-              ON movement.replay_id = ta.replay_id
-             AND movement.analysis_run_id = ta.run_id
-             AND movement.team IS NOT NULL
-             AND ta.target_team IS NOT NULL
-             AND movement.team <> ta.target_team
-        )
         SELECT
             cohort,
             COUNT(*) AS appearance_count,
