@@ -18,10 +18,7 @@ pub fn pad_active_at(pad: &BoostPad, t: f64) -> bool {
         }
     }
     // Trailing start with no matching end yet (pad still in cooldown).
-    if starts.len() > n && starts[n] <= t {
-        return false;
-    }
-    true
+    !(starts.len() > n && starts[n] <= t)
 }
 
 pub fn detect(
