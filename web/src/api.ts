@@ -179,8 +179,11 @@ async function executeRequest<T>(path: string, options: ApiRequestOptions = {}):
 
 function request<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
   const method = (options.method ?? "GET").toUpperCase();
-  const canDedup = method === "GET" && options.cache !== "no-store" && !options.signal;
-  if (!canDedup) {
+  if (method !== "GET") {
+    // A read joined after a write must not receive a response started before it.
+    return executeRequest<T>(path, options).finally(() => inFlightGets.invalidate());
+  }
+  if (options.cache === "no-store" || options.signal) {
     return executeRequest<T>(path, options);
   }
   const key = requestCacheKey(path, options.includeAccessToken ?? true, getAccessToken());
@@ -1292,6 +1295,7 @@ async function favoriteMutation(path: string, method: "PUT" | "DELETE"): Promise
     headers.set("Authorization", `Bearer ${token}`);
   }
   const response = await fetch(path, { method, headers });
+  inFlightGets.invalidate();
   if (!response.ok) {
     const body = await response.text();
     throw new Error(apiErrorMessage(body) || `${response.status} ${response.statusText}`);

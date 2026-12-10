@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearAccessToken,
+  createMistakeReview,
   deleteReplay,
   getPlayerStatOverview,
   getProcessingVersion,
   getReplay,
   invalidateAllApiCaches,
   listEventTypes,
+  listMistakeReviews,
   listReplayEvents,
   listReplayFilterOptions,
   listReplays,
@@ -16,7 +18,7 @@ import {
   uploadReplay,
 } from "./api";
 import { InFlightDeduplicator, LruCache, TtlLruCache } from "./apiCache";
-import type { ReplayResponse } from "./types";
+import type { CreateMistakeReviewRequest, ReplayResponse } from "./types";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(status === 204 ? null : JSON.stringify(payload), {
@@ -336,5 +338,26 @@ describe("api in-memory caching, deduplication, and invalidation", () => {
     await uploadReplay(file);
     const cachedUploaded = await getReplay("r2");
     expect(cachedUploaded.id).toBe("r2");
+  });
+
+  it("does not join a GET that was already in flight when a mutation completed", async () => {
+    let resolveStale: (response: Response) => void = () => {};
+    fetchMock.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        resolveStale = resolve;
+      }),
+    );
+    const stale = listMistakeReviews("r1");
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "review-1" }));
+    await createMistakeReview("r1", {} as CreateMistakeReviewRequest);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ reviews: [{ id: "review-1" }] }));
+    const fresh = await listMistakeReviews("r1");
+    expect(fresh).toEqual({ reviews: [{ id: "review-1" }] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    resolveStale(jsonResponse({ reviews: [] }));
+    await expect(stale).resolves.toEqual({ reviews: [] });
   });
 });
