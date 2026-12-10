@@ -58,6 +58,7 @@ import {
   useCurrentUser,
 } from "./shared";
 
+// The participant set is every player with an aggregate block in the group (the
 // `group-by=player` rows, up to 200) — not just the consistent roster, so a
 // tournament group still ranks everyone. Ranks come from the replay rosters when
 // available (players outside the consistent set may have none).

@@ -117,7 +117,12 @@ const PlayerTimelineSection = lazyWithChunkLoadRecovery(() =>
   import("../stats/playerTimeline").then((module) => ({ default: module.PlayerTimelineSection })),
 );
 
+// Mirror the aggregate-safe game stats: only show completed groups (Mechanics /
+// Rotation are hidden pending a rewrite — see stats/registry.tsx), minus the
+// shot map (needs the 3D scene), plus the player-scope-only Outcomes section.
 const playerStatsSectionGroups: StatGroup[] = completedStatGroups.filter(
+  // Mistakes are processed per replay and need the 3D clip player, so like the
+  // shot map they have no career view.
   (group) => group.id !== "shot-map" && group.id !== "coaching",
 );
 

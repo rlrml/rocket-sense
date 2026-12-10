@@ -203,6 +203,9 @@ export interface FilterFieldConfig {
 }
 
 export interface FilterRangeBound {
+  // Names this bound on its own ("Min rank", "Uploaded after") rather than
+  // leaning on a shared heading, so it reads the same here as it does on the
+  // active-filter chips. Keep in step with filterKeyLabel.
   label: string;
   value: string;
   name?: string;
@@ -213,6 +216,8 @@ export interface FilterRangeConfig {
   id: string;
   from: FilterRangeBound;
   to: FilterRangeBound;
+  // Ordered low-to-high choices. When set the bounds are selects rather than
+  // dates, and position in this list is what "from <= to" is measured against.
   options?: FilterOptionConfig[];
 }
 
@@ -238,6 +243,10 @@ export function FilterGrid({
   );
 }
 
+/* The select equivalent of min/max on a date input: on an ordered scale a bound
+   can't cross its partner, so choices past it are disabled rather than left to
+   silently match nothing. The "" (Any) sentinel means unbounded either way, so
+   it never constrains and is never disabled. */
 function rangeOptionDisabled(
   options: FilterOptionConfig[],
   optionValue: string,
@@ -251,6 +260,10 @@ function rangeOptionDisabled(
   return side === "from" ? index > partnerIndex : index < partnerIndex;
 }
 
+/* Each bound wears its own label, so the pair needs no shared heading and no "–"
+   to explain itself — it is two ordinary filter fields that happen to constrain
+   each other. The wrapper only keeps them side by side, and keeps them together
+   when the grid reflows to fewer columns. */
 function FilterRangeField({ field }: { field: FilterRangeConfig }) {
   const options = field.options;
 
@@ -368,6 +381,9 @@ export interface GroupTreeNode {
   children: GroupTreeNode[];
 }
 
+/// Build a forest of groups from a flat list using `parent_group_id`. A group
+/// whose parent is missing from the list is treated as a root; the `seen` guard
+/// keeps a stray parent cycle from recursing forever.
 export function buildGroupForest(groups: ReplayGroupResponse[]): GroupTreeNode[] {
   const byId = new Map(groups.map((group) => [group.id, group]));
   const childrenByParent = new Map<string | null, ReplayGroupResponse[]>();
@@ -388,6 +404,11 @@ export function buildGroupForest(groups: ReplayGroupResponse[]): GroupTreeNode[]
   return build(null, 0, new Set());
 }
 
+/// Flatten a group forest into render order. When `expanded` is provided, a
+/// node's children are only included if that node's id is in the set, so the
+/// default Groups view shows top-level groups collapsed and you expand them to
+/// reveal subgroups. Omit `expanded` to flatten the whole tree (used by the
+/// group selectors and by search, where every match must stay reachable).
 export function flattenGroupForest(
   nodes: GroupTreeNode[],
   expanded?: Set<string>,
@@ -405,6 +426,8 @@ export function flattenGroupForest(
   return out;
 }
 
+/// Ids of a group and every group nested beneath it. Used to keep a group from
+/// being moved under itself or one of its own descendants.
 export function groupSubtreeIds(groups: ReplayGroupResponse[], rootId: string): Set<string> {
   const childrenByParent = new Map<string, ReplayGroupResponse[]>();
   for (const group of groups) {
@@ -424,6 +447,7 @@ export function groupSubtreeIds(groups: ReplayGroupResponse[], rootId: string): 
   return ids;
 }
 
+/// Root-to-parent chain of a group (excludes the group itself).
 export function groupAncestors(
   groups: ReplayGroupResponse[],
   groupId: string,
@@ -476,6 +500,9 @@ export function replayOptionChoices(
   });
 }
 
+// Maps are listed alphabetically by the name actually rendered: the display name
+// is derived from the map code, so sorting on the code (or on the server's label)
+// would leave the visible list looking unsorted.
 export function mapOptionChoices(
   currentValue: string,
   options: ReplayFilterOption[],
@@ -493,6 +520,9 @@ export function mapOptionChoices(
     .sort((left, right) => left.label.localeCompare(right.label));
 }
 
+// Seasons are a timeline, not a ranking: every season is listed newest-first
+// whether or not the library holds replays from it, so the list stays put as
+// counts change and an empty season reads as "(0)" rather than going missing.
 export function seasonOptionChoices(
   currentValue: string,
   options: ReplayFilterOption[],
@@ -503,6 +533,9 @@ export function seasonOptionChoices(
   }
   for (const option of options) {
     if (!option.value.trim()) continue;
+    // Counts arrive from two sources: the whole-library facets and the replays on
+    // the current page. Keeping the larger one stops a 50-row page from restating
+    // a 4,444-replay season as "(50)" once that season is the active filter.
     const known = byValue.get(option.value);
     if (known && known.count > option.count) continue;
     byValue.set(option.value, option);
@@ -548,10 +581,14 @@ export function optionLabel(option: ReplayFilterOption): string {
   return option.count > 0 ? `${option.label} (${option.count.toLocaleString()})` : option.label;
 }
 
+// Unlike the other filters, a zero here is information — the season exists, the
+// library just has nothing from it — so the count is always spelled out.
 export function seasonOptionLabel(option: ReplayFilterOption): string {
   return `${option.label} (${option.count.toLocaleString()})`;
 }
 
+// A pill identifying who uploaded the replay, badged with the platform/provider
+// glyph for the auth account they signed in with (Steam, Epic, Xbox, Google, ...).
 export function UploaderPill({ uploader }: { uploader: ReplayUploaderResponse | null }) {
   if (!uploader) {
     return (
@@ -575,6 +612,10 @@ export function UploaderPill({ uploader }: { uploader: ReplayUploaderResponse | 
   );
 }
 
+// One small badge per game-type parameter: competitive context
+// (Ranked/Casual/Private/...), ruleset (Soccar/Hoops/...), and team size
+// (1v1/2v2/...). Falls back to the plain playlist label when the playlist
+// isn't recognized.
 export function GameTypeBadges({
   metadata,
   fallback,
@@ -645,6 +686,8 @@ export function ReplayTeams({ replay }: { replay: ReplayResponse }) {
   );
 }
 
+// The match score is the headline of the card, so it sits between the two
+// rosters at display size rather than tucked into each team's heading.
 export function TeamScoreline({ blue, orange }: { blue?: number | null; orange?: number | null }) {
   const describe = (score: number | null | undefined) => (score == null ? "unknown" : `${score}`);
   return (
@@ -658,6 +701,8 @@ export function TeamScoreline({ blue, orange }: { blue?: number | null; orange?:
   );
 }
 
+// Replay headers don't carry an MVP flag; mirror the game's rule of awarding
+// it to the highest scoreboard score on the winning team.
 function mvpPlayer(replay: ReplayResponse): ReplayPlayer | null {
   const blue = replay.summary.team_scores.blue;
   const orange = replay.summary.team_scores.orange;
@@ -682,6 +727,8 @@ function TeamBlock({
   players: ReplayPlayer[];
   tone: "blue" | "orange" | "neutral";
   mvp?: ReplayPlayer | null;
+  // Renders the roster right-to-left so both teams' names hug the outer edges
+  // of the card and the scoreline owns the middle.
   mirrored?: boolean;
 }) {
   const classes = ["team-block", `replay-team-${tone}`, mirrored ? "team-block-mirrored" : ""]
@@ -1373,6 +1420,8 @@ export function friendlyApiMessage(message: string): string {
   return message;
 }
 
+// Floating error banner pinned under the top bar. Dismisses itself so a stale
+// failure never outlives the upload the user has already moved on from.
 export function ErrorToast({ message, onDismiss }: { message: string; onDismiss: () => void }) {
   const [exiting, setExiting] = useState(false);
   const dismissRef = useRef(onDismiss);
@@ -1388,6 +1437,8 @@ export function ErrorToast({ message, onDismiss }: { message: string; onDismiss:
     <div
       className={exiting ? "error-toast exiting" : "error-toast"}
       role="alert"
+      // Both the timer and the close button only start the fade; the end of that
+      // animation is what actually clears the message.
       onAnimationEnd={() => {
         if (exiting) dismissRef.current();
       }}
@@ -1417,6 +1468,11 @@ const STATUS_TONE: Record<string, ChipTone> = {
   failed: "red",
 };
 
+/**
+ * Replay-list status chip. A stale-but-processed replay renders as a single
+ * amber "Processed" chip with a folded-in warning that opens the staleness
+ * detail modal; anything else is a plain tone-coded chip.
+ */
 export function ReplayStatusChip({
   replay,
   currentUser,
@@ -1547,6 +1603,10 @@ export function formatDuration(value: number | null): string {
   return `${minutes}:${seconds.toString().padStart(2, "0")}`;
 }
 
+// Prefer the active (in-game, clock-running) duration, with the wall-clock
+// length of the replay shown in parentheses. Falls back to wall-clock alone
+// when active time is unavailable (e.g. replays processed before active time
+// was tracked).
 export function formatGameDuration(summary: {
   active_seconds: number | null;
   duration_seconds: number | null;
@@ -1618,6 +1678,10 @@ export function humanizeSlug(value: string): string {
   return value.replaceAll(/[_-]+/g, " ").replace(/\b\w/g, (character) => character.toUpperCase());
 }
 
+// Drill-down from a replay group into a player's group-scoped career view. The
+// `group` filter restricts every stat fetch to the group's replays; team-size
+// and game-type are pinned to all/any so the career view's usual 2v2/ranked
+// defaults don't hide a group whose games are a different mode.
 export function groupScopedPlayerStatsPath(
   platform: string,
   platformPlayerId: string,
