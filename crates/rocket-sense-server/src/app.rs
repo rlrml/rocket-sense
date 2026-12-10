@@ -4,7 +4,9 @@ use crate::{
     ballchasing_storage::BallchasingBackedStorage,
     processing,
     rank_benchmark::{BenchmarkWindow, CalcStyle},
-    settings, telemetry,
+    settings,
+    static_assets::StaticAssets,
+    telemetry,
 };
 use anyhow::{Context, Result};
 use axum::{extract::DefaultBodyLimit, Router};
@@ -139,7 +141,19 @@ pub async fn build(settings: settings::Settings) -> Result<Router> {
         egress,
     };
 
-    let router = apply_compression_layer(api::router(state))
+    let static_assets = StaticAssets::new(
+        settings.web_dist_dir,
+        settings.subtr_static_dir,
+        settings.player_public_dir,
+    );
+    tracing::info!(
+        web_dist_dir = %static_assets.web_dist_dir().display(),
+        subtr_static_dir = %static_assets.subtr_static_dir().display(),
+        player_public_dir = %static_assets.player_public_dir().display(),
+        "static asset directories configured"
+    );
+
+    let router = apply_compression_layer(api::router_with_static_assets(state, static_assets))
         .layer(DefaultBodyLimit::max(MAX_REPLAY_UPLOAD_BYTES))
         .layer(CorsLayer::permissive());
     Ok(telemetry::apply_http_layers(router))

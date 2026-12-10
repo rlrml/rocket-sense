@@ -51,21 +51,26 @@ pub(crate) mod boost_materialization {
     };
 }
 
-use crate::app::AppState;
+use crate::{app::AppState, static_assets::StaticAssets};
 use axum::{routing::get, Json, Router};
 pub use openapi::ApiDoc;
 use serde::Serialize;
 use utoipa::OpenApi;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn router(state: AppState) -> Router {
+    router_with_static_assets(state, StaticAssets::default())
+}
+
+pub fn router_with_static_assets(state: AppState, static_assets: StaticAssets) -> Router {
     Router::new()
         .route("/api", get(api_index))
         .merge(auth::public_router().with_state(state.clone()))
         .merge(mechanics::public_router().with_state(state.clone()))
-        .merge(replays::public_router().with_state(state.clone()))
+        .merge(replays::public_router(static_assets.clone()))
         .nest("/api/v1", api_v1_router(state.clone()))
         .route("/api-docs/openapi.json", get(openapi_json))
-        .merge(spa::router().with_state(state))
+        .merge(spa::router(static_assets))
 }
 
 fn api_v1_router(state: AppState) -> Router {

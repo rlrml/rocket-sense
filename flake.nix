@@ -134,6 +134,7 @@
             in
             cleanSourceFilter path type
             && !(name == "subtr-actor" && parentName == "vendor")
+            && !(pkgs.lib.hasPrefix "crates/rocket-sense-server/static/subtr-actor/" relPath)
             && (
               builtins.elem relPath [
                 "Cargo.lock"
@@ -260,11 +261,6 @@
           ROCKET_SENSE_GIT_COMMIT_TIMESTAMP = flakeCommitTimestamp self;
           SUBTR_ACTOR_GIT_SHA = subtr-actor-src.rev or "unknown";
           SUBTR_ACTOR_GIT_COMMIT_TIMESTAMP = flakeCommitTimestamp subtr-actor-src;
-          ROCKET_SENSE_WEB_DIST = rocketSenseWeb;
-          # subtr-actor static player/stats/review assets, built from the
-          # submodule flake instead of committed under static/subtr-actor.
-          ROCKET_SENSE_SUBTR_STATIC = subtr-actor-src.packages.${system}.js-stats-player-pages;
-          ROCKET_SENSE_PLAYER_PUBLIC_STATIC = "${subtr-actor-src.packages.${system}.js-player-pkg}/public";
           cargoArtifacts = rocketSenseServerCargoArtifacts;
           nativeBuildInputs = nativeBuildInputs ++ [ pkgs.removeReferencesTo ];
           auditable = false;
@@ -307,6 +303,9 @@
                   "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
                   "ROCKET_SENSE_BIND_ADDR=0.0.0.0:8080"
                   "ROCKET_SENSE_SERVER_BIN=${rocketSenseServer}/bin/rocket-sense-server"
+                  "ROCKET_SENSE_WEB_DIST_DIR=${rocketSenseWeb}"
+                  "ROCKET_SENSE_SUBTR_STATIC_DIR=${subtr-actor-src.packages.${system}.js-stats-player-pages}"
+                  "ROCKET_SENSE_PLAYER_PUBLIC_DIR=${subtr-actor-src.packages.${system}.js-player-pkg}/public"
                 ];
                 ExposedPorts = {
                   "8080/tcp" = {};

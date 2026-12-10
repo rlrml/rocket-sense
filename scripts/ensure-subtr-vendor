@@ -2,7 +2,7 @@
 # Ensure the generated subtr-actor artifacts exist on disk for local dev and
 # non-Nix CI:
 #   - web/vendor/@rlrml/{subtr-actor,player,viewer}  (the web app's npm packages)
-#   - crates/rocket-sense-server/static/subtr-actor   (server-embedded player/stats assets)
+#   - crates/rocket-sense-server/static/subtr-actor   (runtime-served player/stats assets)
 #
 # Neither is committed (only their package.json manifests + .subtr-actor-rev
 # markers are); both are built from the vendor/subtr-actor submodule flake.
@@ -13,8 +13,8 @@
 # `just sync-subtr-actor` in that case).
 #
 # The Nix builds do NOT use this script: rocketSenseWeb pulls the @rlrml
-# packages from the submodule flake, and the server build points
-# ROCKET_SENSE_SUBTR_STATIC at js-stats-player-pages. Do not wire this into an
+# packages from the submodule flake, and the container image points
+# ROCKET_SENSE_SUBTR_STATIC_DIR at js-stats-player-pages. Do not wire this into an
 # npm `prebuild` hook — that would fire inside the Nix sandbox.
 set -euo pipefail
 

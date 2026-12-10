@@ -3,7 +3,10 @@ use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 
 use rocket_sense_egress::{ExitConfig, PoolConfig};
 
-use crate::rank_benchmark::{self, BenchmarkWindow, CalcStyle};
+use crate::{
+    rank_benchmark::{self, BenchmarkWindow, CalcStyle},
+    static_assets::{DEFAULT_PLAYER_PUBLIC_DIR, DEFAULT_SUBTR_STATIC_DIR, DEFAULT_WEB_DIST_DIR},
+};
 
 const ROCKET_SENSE_USER_AGENT: &str = "rocket-sense";
 
@@ -116,6 +119,12 @@ pub struct Settings {
     pub database_url: Option<String>,
     pub run_migrations: bool,
     pub storage_root: PathBuf,
+    /// Directory containing the built frontend SPA (`web/dist`).
+    pub web_dist_dir: PathBuf,
+    /// Directory containing the subtr-actor viewer/stats/review static apps.
+    pub subtr_static_dir: PathBuf,
+    /// Directory containing the `@rlrml/player` public 3D runtime assets.
+    pub player_public_dir: PathBuf,
     pub process_replays_in_background: bool,
     pub run_replay_processing_workers: bool,
     pub background_processing_concurrency: usize,
@@ -191,6 +200,10 @@ impl Settings {
         let storage_root = env::var_os("ROCKET_SENSE_STORAGE_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("data/storage"));
+        let web_dist_dir = env_path("ROCKET_SENSE_WEB_DIST_DIR", DEFAULT_WEB_DIST_DIR);
+        let subtr_static_dir = env_path("ROCKET_SENSE_SUBTR_STATIC_DIR", DEFAULT_SUBTR_STATIC_DIR);
+        let player_public_dir =
+            env_path("ROCKET_SENSE_PLAYER_PUBLIC_DIR", DEFAULT_PLAYER_PUBLIC_DIR);
         let process_replays_in_background = env::var("ROCKET_SENSE_PROCESS_REPLAYS_IN_BACKGROUND")
             .map(|value| value != "0" && value.to_lowercase() != "false")
             .unwrap_or(true);
@@ -244,6 +257,9 @@ impl Settings {
             database_url,
             run_migrations,
             storage_root,
+            web_dist_dir,
+            subtr_static_dir,
+            player_public_dir,
             process_replays_in_background,
             run_replay_processing_workers,
             background_processing_concurrency,
@@ -334,6 +350,17 @@ fn env_usize(key: &str) -> Option<usize> {
     env::var(key)
         .ok()
         .and_then(|value| value.trim().parse().ok())
+}
+
+fn env_path(key: &str, default: &str) -> PathBuf {
+    env_path_from_value(env::var_os(key), default)
+}
+
+fn env_path_from_value(value: Option<std::ffi::OsString>, default: &str) -> PathBuf {
+    value
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default))
 }
 
 fn configured_jwt_secret() -> Option<(String, bool)> {

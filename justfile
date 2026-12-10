@@ -6,7 +6,7 @@ railbird_registry := env_var_or_default("ROCKET_SENSE_RAILBIRD_REGISTRY", "192.1
 default:
     @just --list
 
-build: web-build
+build:
     {{nix_develop}} cargo build --workspace
 
 # Populate generated subtr-actor artifacts (web/vendor/@rlrml + the server's
@@ -85,7 +85,7 @@ fmt:
 fmt-check:
     {{nix_develop}} cargo fmt -- --check
 
-clippy: web-build
+clippy:
     {{nix_develop}} cargo clippy --workspace -- -D warnings
 
 # Check migration version numbers are unique (matches CI; parallel PRs collide)
@@ -104,8 +104,7 @@ check-migrations:
 #
 # NOTE: clippy uses CI's exact flags (`--workspace -- -D warnings`), so a warning
 # in a test or any crate fails CI even though a plain `cargo build` passes.
-# Prefer the `just clippy` / `just fmt-check` recipes over bare cargo, and the
-# server crate embeds web/dist via build.rs, so clippy depends on `web-build`.
+# Prefer the `just clippy` / `just fmt-check` recipes over bare cargo.
 # ---------------------------------------------------------------------------
 
 # Fast quality gate: migrations + web style/typecheck/test + Rust fmt/clippy. Run clean before every commit.

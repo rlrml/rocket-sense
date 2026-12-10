@@ -2,7 +2,10 @@ use super::*;
 use super::{accumulate_group_boost_tracks, boost_band_index, GroupBoostAccumulator};
 use axum::{
     body::{to_bytes, Body},
-    http::{header::ETAG, Request},
+    http::{
+        header::{ETAG, IF_NONE_MATCH},
+        Request,
+    },
 };
 use std::collections::HashMap as TestHashMap;
 use tower::ServiceExt;
@@ -27,58 +30,93 @@ fn ballchasing_storage_read_errors_have_upstream_statuses() {
     assert_eq!(upstream_failure.status, StatusCode::BAD_GATEWAY);
 }
 
-#[test]
-fn subtr_actor_viewer_assets_are_embedded_with_browser_content_types() {
-    assert_index_assets_are_embedded(SUBTR_ACTOR_VIEWER_INDEX, "assets/");
-    assert!(subtr_actor_asset("assets/missing.js").is_none());
+#[tokio::test]
+async fn subtr_actor_viewer_assets_are_embedded_with_browser_content_types() {
+    let assets = StaticAssets::for_workspace_tests();
+    let index = assets
+        .read_subtr_actor_index("index.html")
+        .await
+        .expect("viewer index should exist");
+    assert_index_assets_resolve(&assets, &index, "assets/").await;
+    assert!(assets
+        .read_subtr_actor_asset_conditional("assets/missing.js", &HeaderMap::new())
+        .await
+        .is_none());
 }
 
-#[test]
-fn subtr_actor_stats_assets_are_embedded_with_browser_content_types() {
-    assert_index_assets_are_embedded(SUBTR_ACTOR_STATS_INDEX, "stats/assets/");
-    assert!(subtr_actor_asset("stats/assets/missing.js").is_none());
+#[tokio::test]
+async fn subtr_actor_stats_assets_are_embedded_with_browser_content_types() {
+    let assets = StaticAssets::for_workspace_tests();
+    let index = assets
+        .read_subtr_actor_index("stats/index.html")
+        .await
+        .expect("stats index should exist");
+    assert_index_assets_resolve(&assets, &index, "stats/assets/").await;
+    assert!(assets
+        .read_subtr_actor_asset_conditional("stats/assets/missing.js", &HeaderMap::new())
+        .await
+        .is_none());
 }
 
-#[test]
-fn subtr_actor_review_assets_are_embedded_with_browser_content_types() {
-    assert_index_assets_are_embedded(SUBTR_ACTOR_REVIEW_INDEX, "review/assets/");
-    assert!(subtr_actor_asset("review/assets/missing.js").is_none());
+#[tokio::test]
+async fn subtr_actor_review_assets_are_embedded_with_browser_content_types() {
+    let assets = StaticAssets::for_workspace_tests();
+    let index = assets
+        .read_subtr_actor_index("review/index.html")
+        .await
+        .expect("review index should exist");
+    assert_index_assets_resolve(&assets, &index, "review/assets/").await;
+    assert!(assets
+        .read_subtr_actor_asset_conditional("review/assets/missing.js", &HeaderMap::new())
+        .await
+        .is_none());
 }
 
-#[test]
-fn subtr_actor_viewer_runtime_assets_are_embedded_with_browser_content_types() {
-    let stadium = subtr_actor_asset("models/stadium/stadium.glb")
-        .expect("viewer stadium model should be embedded");
-    assert_eq!(stadium.content_type, "model/gltf-binary");
-    assert!(!stadium.bytes.is_empty());
+#[tokio::test]
+async fn subtr_actor_viewer_runtime_assets_are_embedded_with_browser_content_types() {
+    let assets = StaticAssets::for_workspace_tests();
+    let headers = HeaderMap::new();
 
-    let draco = subtr_actor_asset("draco/draco_decoder.js")
-        .expect("viewer draco decoder should be embedded");
-    assert_eq!(draco.content_type, "application/javascript; charset=utf-8");
-    assert!(!draco.bytes.is_empty());
+    let (content_type, bytes) =
+        expect_found_asset(&assets, "models/stadium/stadium.glb", &headers).await;
+    assert_eq!(content_type, "model/gltf-binary");
+    assert!(!bytes.is_empty());
+
+    let (content_type, bytes) =
+        expect_found_asset(&assets, "draco/draco_decoder.js", &headers).await;
+    assert_eq!(content_type, "application/javascript; charset=utf-8");
+    assert!(!bytes.is_empty());
 
     // The viewer renders the arena environment, so its skybox HDR must be
-    // embedded and reachable at `/subtr-actor/skyboxes/...`.
-    let skybox = subtr_actor_asset("skyboxes/PlanetaryEarth4k.hdr")
-        .expect("viewer skybox should be embedded");
-    assert!(!skybox.bytes.is_empty());
+    // reachable at `/subtr-actor/skyboxes/...`.
+    let (_, bytes) = expect_found_asset(&assets, "skyboxes/PlanetaryEarth4k.hdr", &headers).await;
+    assert!(!bytes.is_empty());
 }
 
-#[test]
-fn subtr_actor_shared_3d_assets_resolve_under_every_app_prefix() {
-    // The root viewer, stats, and review apps each load with their own base URL
-    // and fetch the (byte-identical) 3D asset set under their own prefix. Every
-    // prefix must resolve, and to the *same* embedded bytes — the build-time
-    // dedup means there is one copy aliased by all three, not three copies.
-    let base = subtr_actor_asset("models/ball/scene.gltf").expect("root models should be embedded");
+#[tokio::test]
+async fn subtr_actor_shared_3d_assets_resolve_under_every_app_prefix() {
+    let assets = StaticAssets::for_workspace_tests();
+    let headers = HeaderMap::new();
+
+    let (_, base_bytes) = expect_found_asset(&assets, "models/ball/scene.gltf", &headers).await;
     for prefix in ["stats/", "review/"] {
-        let aliased = subtr_actor_asset(&format!("{prefix}models/ball/scene.gltf"))
-            .unwrap_or_else(|| panic!("{prefix}models/ball/scene.gltf should be embedded"));
-        assert!(
-            std::ptr::eq(aliased.bytes.as_ptr(), base.bytes.as_ptr()),
-            "{prefix}models should alias the shared embedded copy, not duplicate it"
+        let (_, aliased_bytes) = expect_found_asset(
+            &assets,
+            &format!("{prefix}models/ball/scene.gltf"),
+            &headers,
+        )
+        .await;
+        assert_eq!(
+            aliased_bytes, base_bytes,
+            "{prefix}models should match the root 3D asset"
         );
-        assert!(subtr_actor_asset(&format!("{prefix}skyboxes/PlanetaryEarth4k.hdr")).is_some());
+        assert!(assets
+            .read_subtr_actor_asset_conditional(
+                &format!("{prefix}skyboxes/PlanetaryEarth4k.hdr"),
+                &headers,
+            )
+            .await
+            .is_some());
     }
 }
 
@@ -118,17 +156,11 @@ fn public_router_builds_without_route_conflicts() {
     // The single `/subtr-actor/{*asset_path}` wildcard coexists with the static
     // SPA index routes and the root `/models` + `/draco` aliases. Building the
     // router asserts none of these conflict (axum panics on conflict).
-    let _ = public_router();
+    let _ = public_router(StaticAssets::for_workspace_tests());
 }
 
 fn subtr_actor_cache_test_router() -> Router {
-    Router::new()
-        .route("/subtr-actor/", get(subtr_actor_viewer))
-        .route("/subtr-actor/stats/", get(subtr_actor_stats))
-        .route("/subtr-actor/review/", get(subtr_actor_review))
-        .route("/subtr-actor/{*asset_path}", get(subtr_actor_app_asset))
-        .route("/models/{*asset_path}", get(subtr_actor_root_model_asset))
-        .route("/draco/{*asset_path}", get(subtr_actor_root_draco_asset))
+    public_router(StaticAssets::for_workspace_tests())
 }
 
 #[tokio::test]
@@ -155,12 +187,17 @@ async fn subtr_actor_indexes_are_revalidated_on_every_visit() {
 
 #[tokio::test]
 async fn subtr_actor_hashed_bundles_are_immutable() {
-    for (index, prefix) in [
-        (SUBTR_ACTOR_VIEWER_INDEX, ""),
-        (SUBTR_ACTOR_STATS_INDEX, "stats/"),
-        (SUBTR_ACTOR_REVIEW_INDEX, "review/"),
+    let assets = StaticAssets::for_workspace_tests();
+    for (index_path, prefix) in [
+        ("index.html", ""),
+        ("stats/index.html", "stats/"),
+        ("review/index.html", "review/"),
     ] {
-        let asset_path = asset_paths(index)
+        let index = assets
+            .read_subtr_actor_index(index_path)
+            .await
+            .unwrap_or_else(|| panic!("missing index {index_path}"));
+        let asset_path = asset_paths(&index)
             .into_iter()
             .next()
             .expect("viewer index should reference a hashed asset");
@@ -266,39 +303,86 @@ fn assert_strong_sha256_etag(etag: &str) {
     );
 }
 
-#[test]
-fn subtr_actor_stats_index_serves_report_app() {
-    assert!(SUBTR_ACTOR_STATS_INDEX.contains("subtr-actor stats report"));
-    assert!(asset_paths(SUBTR_ACTOR_STATS_INDEX)
-        .iter()
-        .any(|path| path.ends_with(".js")));
-    assert!(asset_paths(SUBTR_ACTOR_STATS_INDEX)
+#[tokio::test]
+async fn subtr_actor_rejects_path_traversal_with_not_found() {
+    let app = subtr_actor_cache_test_router();
+    for bad_path in [
+        "/subtr-actor/../Cargo.toml",
+        "/subtr-actor/../../Cargo.toml",
+        "/subtr-actor//etc/passwd",
+        "/models/../index.html",
+        "/draco/../index.html",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(bad_path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{bad_path}");
+    }
+}
+
+#[tokio::test]
+async fn subtr_actor_stats_index_serves_report_app() {
+    let assets = StaticAssets::for_workspace_tests();
+    let index = assets
+        .read_subtr_actor_index("stats/index.html")
+        .await
+        .expect("stats index should exist");
+    assert!(index.contains("subtr-actor stats report"));
+    assert!(asset_paths(&index).iter().any(|path| path.ends_with(".js")));
+    assert!(asset_paths(&index)
         .iter()
         .any(|path| path.ends_with(".css")));
 }
 
-#[test]
-fn subtr_actor_review_index_serves_event_review_player() {
-    assert!(SUBTR_ACTOR_REVIEW_INDEX.contains("stat evaluation player"));
-    assert!(asset_paths(SUBTR_ACTOR_REVIEW_INDEX)
-        .iter()
-        .any(|path| path.ends_with(".js")));
+#[tokio::test]
+async fn subtr_actor_review_index_serves_event_review_player() {
+    let assets = StaticAssets::for_workspace_tests();
+    let index = assets
+        .read_subtr_actor_index("review/index.html")
+        .await
+        .expect("review index should exist");
+    assert!(index.contains("stat evaluation player"));
+    assert!(asset_paths(&index).iter().any(|path| path.ends_with(".js")));
 }
 
-fn assert_index_assets_are_embedded(index: &str, prefix: &str) {
+async fn expect_found_asset(
+    assets: &StaticAssets,
+    key: &str,
+    headers: &HeaderMap,
+) -> (&'static str, Vec<u8>) {
+    match assets
+        .read_subtr_actor_asset_conditional(key, headers)
+        .await
+        .unwrap_or_else(|| panic!("missing asset {key}"))
+    {
+        ConditionalStaticAsset::Found {
+            content_type,
+            bytes,
+            ..
+        } => (content_type, bytes),
+        ConditionalStaticAsset::NotModified { .. } => {
+            panic!("unexpected 304 for {key} with empty headers")
+        }
+    }
+}
+
+async fn assert_index_assets_resolve(assets: &StaticAssets, index: &str, prefix: &str) {
     let paths = asset_paths(index);
+    let headers = HeaderMap::new();
     assert!(!paths.is_empty());
     for path in paths {
         let key = format!("{prefix}{path}");
-        let asset = subtr_actor_asset(&key).unwrap_or_else(|| panic!("missing asset {key}"));
+        let (content_type, bytes) = expect_found_asset(assets, &key, &headers).await;
         if path.ends_with(".css") {
-            assert_eq!(asset.content_type, "text/css; charset=utf-8");
+            assert_eq!(content_type, "text/css; charset=utf-8");
         } else if path.ends_with(".js") {
-            assert_eq!(asset.content_type, "application/javascript; charset=utf-8");
-            assert!(!asset.bytes.is_empty());
+            assert_eq!(content_type, "application/javascript; charset=utf-8");
+            assert!(!bytes.is_empty());
         } else if path.ends_with(".wasm") {
-            assert_eq!(asset.content_type, "application/wasm");
-            assert!(asset.bytes.len() > 1_000_000);
+            assert_eq!(content_type, "application/wasm");
+            assert!(bytes.len() > 1_000_000);
         }
     }
 }
