@@ -8,10 +8,8 @@ export interface EventTypeGroup {
 
 const labelLikeEventCategories = new Set(["context"]);
 
-// Fallback key sets used ONLY when an event type or stat row does not carry a
-// specific category from `/api/v1/events/types` (i.e. missing, blank, or the
-// generic `"event"` placeholder). New subtr-actor mechanics returned with
-// `category: "mechanic"` are classified automatically without touching this list.
+// Fallback mechanic keys, used only when an event type does not carry a specific
+// category from `/api/v1/events/types` (missing, blank, or the generic `"event"`).
 const fallbackMechanicEventTypeKeys = new Set([
   "air_dribble",
   "backboard",
@@ -36,7 +34,11 @@ const fallbackMechanicEventTypeKeys = new Set([
   "flip_reset_followup_dodge",
 ]);
 
-const fallbackContextEventTypeKeys = new Set([
+// Always context, whatever category is stored. Mirrors the server's
+// CONTEXT_EVENT_TYPE_KEYS; stat aggregate rows carry the raw stored category
+// (e.g. `goal_context` is stored as `core`), so the key check must not be gated
+// on a missing category.
+const contextEventTypeKeys = new Set([
   "core_player",
   "core_player_scoreboard",
   "goal_context",
@@ -76,14 +78,7 @@ export function isReviewSelectableEventType(
 }
 
 export function isContextStat(stat: { key: string; category?: string | null }): boolean {
-  const category = normalizeEventCategory(stat.category);
-  if (category === "context") {
-    return true;
-  }
-  if (!category || category === "event") {
-    return fallbackContextEventTypeKeys.has(stat.key) || stat.key.startsWith("goal_tag_");
-  }
-  return false;
+  return normalizeEventCategory(stat.category) === "context" || contextEventTypeKeys.has(stat.key);
 }
 
 export function normalizeEventCategory(value: string | null | undefined): string {
@@ -98,7 +93,7 @@ export function normalizeEventCategory(value: string | null | undefined): string
 }
 
 function derivedEventCategoryFromKey(key: string): string {
-  if (key.startsWith("goal_tag_") || fallbackContextEventTypeKeys.has(key)) {
+  if (key.startsWith("goal_tag_") || contextEventTypeKeys.has(key)) {
     return "context";
   }
   if (fallbackMechanicEventTypeKeys.has(key) || key.startsWith("mechanic.")) {

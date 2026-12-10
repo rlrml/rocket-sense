@@ -48,10 +48,14 @@ describe("eventTypes classification", () => {
     expect(groups[0].eventTypes.map((et) => et.key)).toEqual(["zap_dash"]);
   });
 
-  it("identifies context stats using category first and fallback set when uncategorized", () => {
+  it("identifies context stats by category or by known context key", () => {
     expect(isContextStat({ key: "any_new_ctx", category: "context" })).toBe(true);
     expect(isContextStat({ key: "goal", category: "core" })).toBe(false);
     expect(isContextStat({ key: "goal_context", category: "" })).toBe(true);
     expect(isContextStat({ key: "goal_context", category: "event" })).toBe(true);
+    // Stat aggregates carry the raw stored category, not the canonical one.
+    expect(isContextStat({ key: "goal_context", category: "core" })).toBe(true);
+    expect(isContextStat({ key: "core_player_scoreboard", category: "core" })).toBe(true);
+    expect(isContextStat({ key: "goal_tag_open_net", category: "event" })).toBe(false);
   });
 });
