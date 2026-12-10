@@ -668,8 +668,10 @@ async fn partitioned_refresh_scopes_goal_tags_and_supports_per_player_multi_wind
 
     // 5 recent ranked-2v2 replays for player `grinder` (passes MIN_PLAYER_GAMES = 5)
     // and 1 replay for `casual` (below MIN_PLAYER_GAMES). Tag = `aerial`.
+    let mut seeded_replay_ids = Vec::new();
     for i in 0..5 {
         let (r, run) = seed_replay(1 + i, "s17", 2, 1).await;
+        seeded_replay_ids.push(r);
         let grinder_rp = seed_player(r, "grinder", 0, 12, 300).await;
         seed_player(r, &format!("mate_{i}"), 0, 12, 200).await;
         seed_player(r, &format!("opp_a_{i}"), 1, 12, 150).await;
@@ -679,6 +681,7 @@ async fn partitioned_refresh_scopes_goal_tags_and_supports_per_player_multi_wind
         }
     }
     let (r_casual, _run_casual) = seed_replay(2, "s17", 1, 2).await;
+    seeded_replay_ids.push(r_casual);
     seed_player(r_casual, "casual", 0, 12, 900).await;
     seed_player(r_casual, "casual_mate", 0, 12, 100).await;
     seed_player(r_casual, "casual_opp_a", 1, 12, 200).await;
@@ -686,12 +689,14 @@ async fn partitioned_refresh_scopes_goal_tags_and_supports_per_player_multi_wind
 
     // 1 recent ranked-1v1 replay with its own playlist-only goal tag `duel_only`.
     let (r_1v1, run_1v1) = seed_replay(1, "s17", 3, 1).await;
+    seeded_replay_ids.push(r_1v1);
     let duel_rp = seed_player(r_1v1, "duelist", 0, 12, 400).await;
     seed_player(r_1v1, "duel_opp", 1, 12, 200).await;
     seed_goal_tag(run_1v1, r_1v1, duel_rp, "duel_only").await;
 
     // 1 out-of-window (500 days old) ranked-2v2 replay with goal tag `ancient_tag`.
     let (r_old, run_old) = seed_replay(500, "s10", 2, 0).await;
+    seeded_replay_ids.push(r_old);
     let old_rp = seed_player(r_old, "ancient_p", 0, 12, 250).await;
     seed_player(r_old, "ancient_m", 0, 12, 250).await;
     seed_player(r_old, "ancient_o1", 1, 12, 100).await;
@@ -817,5 +822,28 @@ async fn partitioned_refresh_scopes_goal_tags_and_supports_per_player_multi_wind
             (score_mean - 60.0).abs() < 1e-9,
             "{window_key}: expected grinder's 60.0/min, got {score_mean}"
         );
+    }
+
+    // Clean up seeded synthetic replays and materialized benchmark rows so
+    // subsequent ignored tests sharing CI's database start from a clean slate.
+    sqlx::query("UPDATE replays SET canonical_analysis_run_id = NULL WHERE id = ANY($1)")
+        .bind(&seeded_replay_ids)
+        .execute(&pool)
+        .await
+        .expect("clear canonical_analysis_run_id on seeded replays");
+    sqlx::query("DELETE FROM replays WHERE id = ANY($1)")
+        .bind(&seeded_replay_ids)
+        .execute(&pool)
+        .await
+        .expect("delete seeded replays");
+    for table in [
+        "rank_benchmark_stats",
+        "rank_benchmark_population",
+        "rank_benchmark_meta",
+    ] {
+        sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&pool)
+            .await
+            .expect("clear rank benchmark table");
     }
 }
