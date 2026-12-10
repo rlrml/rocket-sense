@@ -240,8 +240,18 @@ resource "kubernetes_deployment_v1" "postgres" {
           # long query. Without this, PostgreSQL may not observe the closed TCP
           # connection until it tries to return a result, leaving orphaned
           # refreshes running for hours after a rollout or node disruption.
+          # Memory, WAL, and I/O planner defaults target the single-node NVMe
+          # host running analytical career-stats queries alongside ingestion.
           args = [
             "-c", "client_connection_check_interval=10s",
+            "-c", "shared_buffers=2GB",
+            "-c", "effective_cache_size=6GB",
+            "-c", "work_mem=32MB",
+            "-c", "maintenance_work_mem=256MB",
+            "-c", "random_page_cost=1.1",
+            "-c", "effective_io_concurrency=200",
+            "-c", "max_wal_size=2GB",
+            "-c", "checkpoint_completion_target=0.9",
           ]
 
           port {
@@ -278,12 +288,28 @@ resource "kubernetes_deployment_v1" "postgres" {
             name       = "postgres-data"
             mount_path = "/var/lib/postgresql/data"
           }
+
+          # Parallel queries allocate dynamic shared memory under /dev/shm; the
+          # 64Mi container default is too small for parallel hash joins at
+          # work_mem=32MB.
+          volume_mount {
+            name       = "postgres-shm"
+            mount_path = "/dev/shm"
+          }
         }
 
         volume {
           name = "postgres-data"
           persistent_volume_claim {
             claim_name = kubernetes_persistent_volume_claim_v1.postgres.metadata[0].name
+          }
+        }
+
+        volume {
+          name = "postgres-shm"
+          empty_dir {
+            medium     = "Memory"
+            size_limit = "1Gi"
           }
         }
       }

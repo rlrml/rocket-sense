@@ -14,7 +14,17 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tower_http::cors::CorsLayer;
+use tower_http::{
+    compression::{
+        predicate::{DefaultPredicate, NotForContentType, Predicate},
+        CompressionLayer,
+    },
+    cors::CorsLayer,
+};
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod tests;
 
 pub(crate) const MAX_REPLAY_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
@@ -129,10 +139,23 @@ pub async fn build(settings: settings::Settings) -> Result<Router> {
         egress,
     };
 
-    let router = api::router(state)
+    let router = apply_compression_layer(api::router(state))
         .layer(DefaultBodyLimit::max(MAX_REPLAY_UPLOAD_BYTES))
         .layer(CorsLayer::permissive());
     Ok(telemetry::apply_http_layers(router))
+}
+
+fn apply_compression_layer(router: Router) -> Router {
+    // Compress API JSON, JS, HTML, CSS, and WASM payloads while skipping
+    // already-compressed or opaque binary replay downloads.
+    let predicate = DefaultPredicate::new()
+        .and(NotForContentType::new(
+            "application/vnd.rocketleague.replay",
+        ))
+        .and(NotForContentType::new("application/gzip"))
+        .and(NotForContentType::new("application/zstd"))
+        .and(NotForContentType::new("application/octet-stream"));
+    router.layer(CompressionLayer::new().compress_when(predicate))
 }
 
 pub async fn run_worker(settings: settings::Settings) -> Result<()> {
