@@ -154,12 +154,12 @@ impl StaticAssets {
                 return Some(ConditionalStaticAsset::NotModified { etag });
             }
             let bytes = tokio::fs::read(&path).await.ok()?;
-            let etag = if bytes.len() as u64 == len {
-                etag
+            let (bytes, etag) = if bytes.len() as u64 == len {
+                (bytes, etag)
             } else {
-                let refreshed = strong_etag(&bytes);
+                let (bytes, refreshed) = hash_etag(bytes).await?;
                 self.store_etag(path, bytes.len() as u64, modified, refreshed.clone());
-                refreshed
+                (bytes, refreshed)
             };
             return Some(ConditionalStaticAsset::Found {
                 content_type,
@@ -169,7 +169,7 @@ impl StaticAssets {
         }
 
         let bytes = tokio::fs::read(&path).await.ok()?;
-        let etag = strong_etag(&bytes);
+        let (bytes, etag) = hash_etag(bytes).await?;
         self.store_etag(path, len, modified, etag.clone());
 
         if if_none_match_matches(request_headers, &etag) {
@@ -198,6 +198,32 @@ impl StaticAssets {
                     modified,
                     etag,
                 },
+            );
+        }
+    }
+
+    /// Logs a warning for each configured directory that is missing its entry
+    /// point, since a wrong path otherwise only surfaces as per-request 404s.
+    pub fn warn_on_missing_dirs(&self) {
+        for (setting, expected) in [
+            (
+                "ROCKET_SENSE_WEB_DIST_DIR",
+                self.inner.web_dist_dir.join("index.html"),
+            ),
+            (
+                "ROCKET_SENSE_SUBTR_STATIC_DIR",
+                self.inner.subtr_static_dir.join("index.html"),
+            ),
+        ] {
+            if !expected.is_file() {
+                tracing::warn!(setting, path = %expected.display(), "static asset entry point not found");
+            }
+        }
+        if !self.inner.player_public_dir.is_dir() {
+            tracing::warn!(
+                setting = "ROCKET_SENSE_PLAYER_PUBLIC_DIR",
+                path = %self.inner.player_public_dir.display(),
+                "static asset directory not found"
             );
         }
     }
@@ -294,6 +320,16 @@ pub fn content_type(path: &Path) -> &'static str {
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
     }
+}
+
+/// Hashes on the blocking pool: the 3D assets run to several MB each.
+async fn hash_etag(bytes: Vec<u8>) -> Option<(Vec<u8>, String)> {
+    tokio::task::spawn_blocking(move || {
+        let etag = strong_etag(&bytes);
+        (bytes, etag)
+    })
+    .await
+    .ok()
 }
 
 pub fn strong_etag(bytes: &[u8]) -> String {

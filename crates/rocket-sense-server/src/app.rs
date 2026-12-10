@@ -152,6 +152,7 @@ pub async fn build(settings: settings::Settings) -> Result<Router> {
         player_public_dir = %static_assets.player_public_dir().display(),
         "static asset directories configured"
     );
+    static_assets.warn_on_missing_dirs();
 
     let router = apply_compression_layer(api::router_with_static_assets(state, static_assets))
         .layer(DefaultBodyLimit::max(MAX_REPLAY_UPLOAD_BYTES))

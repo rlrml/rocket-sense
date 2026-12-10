@@ -73,8 +73,9 @@ jobs:
         working-directory: web
         run: npm test
 
-      # The server crate embeds web/dist via build.rs, so the web build must
-      # precede any cargo build/clippy/test (mirrors the justfile dependencies).
+      # The server's SPA tests read web/dist (and the subtr-actor static tree
+      # populated by ensure-subtr-vendor above) from disk, so build it before
+      # `cargo test`.
       - name: Build web
         working-directory: web
         run: npm run build
