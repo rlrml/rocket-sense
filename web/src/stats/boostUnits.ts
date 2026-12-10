@@ -13,6 +13,8 @@ export { boostAmountToPercent } from "@rlrml/player/boost-units";
 
 import { boostAmountToPercent } from "@rlrml/player/boost-units";
 
+export const boostEventTypes = ["boost_pickup", "boost_respawn"];
+
 /** Formats a raw boost amount as a rounded, localized display percentage. */
 export function formatBoostPercent(value: number | null | undefined): string {
   const percent = boostAmountToPercent(value);
