@@ -1,5 +1,137 @@
 use super::*;
 
+#[test]
+fn queue_name_matches_partial_index_predicate() {
+    assert_eq!(
+        REPLAY_PROCESSING_QUEUE_NAME,
+        "rocket-sense:replay-processing"
+    );
+}
+
+#[test]
+fn filter_unseen_replay_ids_deduplicates_active_and_input_duplicates() {
+    let [r1, r2, r3, r4] = [1, 2, 3, 4].map(Uuid::from_u128);
+    let mut already_queued = HashSet::from([r2]);
+
+    let to_enqueue = filter_unseen_replay_ids(vec![r1, r2, r3, r1, r4, r3], &mut already_queued);
+
+    assert_eq!(to_enqueue, vec![r1, r3, r4]);
+    assert_eq!(already_queued, HashSet::from([r1, r2, r3, r4]));
+}
+
+#[tokio::test]
+#[ignore = "requires RS_REPROCESS_TEST_DATABASE_URL"]
+async fn bulk_enqueue_deduplicates_active_jobs_and_sets_priorities() {
+    let database_url = std::env::var("RS_REPROCESS_TEST_DATABASE_URL").expect("test database URL");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .expect("connect to test database");
+
+    rocket_sense_db::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+
+    let [pending_id, queued_id, running_id, done_id, failed_id, fresh_id] =
+        [101, 102, 103, 104, 105, 106].map(Uuid::from_u128);
+
+    // Seed replays and pre-existing apalis jobs across active and terminal statuses.
+    sqlx::query("DELETE FROM apalis.jobs WHERE job_type = $1")
+        .bind(REPLAY_PROCESSING_QUEUE_NAME)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for (idx, (replay_id, status)) in [
+        (pending_id, "Pending"),
+        (queued_id, "Queued"),
+        (running_id, "Running"),
+        (done_id, "Done"),
+        (failed_id, "Failed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let payload = serde_json::to_vec(&ReplayProcessingJob {
+            replay_id,
+            force: false,
+        })
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO apalis.jobs (id, job_type, job, status, priority)
+             VALUES ($1, $2, $3, $4, 0)",
+        )
+        .bind(format!("seed-job-{idx}"))
+        .bind(REPLAY_PROCESSING_QUEUE_NAME)
+        .bind(payload)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Active set should include only Pending/Queued/Running.
+    let active = load_active_queued_replay_ids(&pool).await.unwrap();
+    assert_eq!(active, HashSet::from([pending_id, queued_id, running_id]));
+
+    // Bulk enqueue skips Pending/Queued/Running, enqueues Done/Failed/fresh once.
+    let enqueued = enqueue_replay_processing_batch(
+        &pool,
+        vec![
+            pending_id, queued_id, running_id, done_id, failed_id, fresh_id, fresh_id,
+        ],
+        true,
+        REPROCESS_JOB_PRIORITY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(enqueued, 3);
+
+    // A second bulk call for the exact same IDs should skip all of them.
+    let enqueued_again = enqueue_replay_processing_batch(
+        &pool,
+        vec![
+            pending_id, queued_id, running_id, done_id, failed_id, fresh_id,
+        ],
+        true,
+        REPROCESS_JOB_PRIORITY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(enqueued_again, 0);
+
+    // Single-replay enqueue also deduplicates against the newly inserted jobs.
+    assert!(!enqueue_replay_reprocessing_job(&pool, fresh_id)
+        .await
+        .unwrap());
+
+    // Newly enqueued jobs carry force=true and REPROCESS_JOB_PRIORITY.
+    let rows: Vec<(String, i32, bool)> = sqlx::query_as(
+        r#"
+        SELECT apalis.replay_job_replay_id(job) AS replay_id,
+               priority,
+               (convert_from(job, 'UTF8')::jsonb ->> 'force')::boolean AS force
+        FROM apalis.jobs
+        WHERE job_type = 'rocket-sense:replay-processing'
+          AND status = 'Pending'
+          AND id NOT LIKE 'seed-job-%'
+        ORDER BY replay_id
+        "#,
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (done_id.to_string(), REPROCESS_JOB_PRIORITY, true),
+            (failed_id.to_string(), REPROCESS_JOB_PRIORITY, true),
+            (fresh_id.to_string(), REPROCESS_JOB_PRIORITY, true),
+        ]
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires RS_REPROCESS_TEST_DATABASE_URL"]
 async fn reprocess_selection_respects_force_and_replay_filter() {

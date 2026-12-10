@@ -15,7 +15,10 @@ use bytes::Bytes;
 use rocket_sense_storage::ObjectStorage;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::{sync::Semaphore, task::JoinSet};
 use uuid::Uuid;
 
@@ -24,6 +27,8 @@ use uuid::Uuid;
 mod tests;
 
 pub(crate) const REPLAY_PROCESSING_QUEUE_NAME: &str = "rocket-sense:replay-processing";
+/// Maximum number of apalis jobs inserted per multi-row `UNNEST` batch.
+const ENQUEUE_BATCH_SIZE: usize = 1_000;
 const ROTATION_PROFILE_TIMING_STREAMS: [&str; 3] =
     ["rotation_role", "ball_depth", "first_man_change"];
 const POSITIONING_PROFILE_TIMING_STREAMS: [&str; 6] = [
@@ -228,18 +233,24 @@ async fn enqueue_replay_processing_job_inner(
     // Startup re-enqueue sweeps and repeated reprocess requests would
     // otherwise pile up duplicate jobs for the same replay; one outstanding
     // job is enough since processing always reads current state.
+    // The literal `job_type` matches the partial index predicate on
+    // `apalis_jobs_active_replay_id_idx` so Postgres can use an index scan even
+    // under generic prepared-statement plans.
+    debug_assert_eq!(
+        REPLAY_PROCESSING_QUEUE_NAME,
+        "rocket-sense:replay-processing"
+    );
     let already_queued: bool = sqlx::query_scalar(
         r#"
         SELECT EXISTS (
             SELECT 1
             FROM apalis.jobs
-            WHERE job_type = $1
+            WHERE job_type = 'rocket-sense:replay-processing'
               AND status IN ('Pending', 'Queued', 'Running')
-              AND convert_from(job, 'UTF8')::jsonb ->> 'replay_id' = $2
+              AND apalis.replay_job_replay_id(job) = $1
         )
         "#,
     )
-    .bind(REPLAY_PROCESSING_QUEUE_NAME)
     .bind(replay_id.to_string())
     .fetch_one(pool)
     .await
@@ -260,6 +271,84 @@ async fn enqueue_replay_processing_job_inner(
         .await
         .with_context(|| format!("failed to enqueue replay processing job for {replay_id}"))?;
     Ok(true)
+}
+
+async fn load_active_queued_replay_ids(pool: &PgPool) -> Result<HashSet<Uuid>> {
+    debug_assert_eq!(
+        REPLAY_PROCESSING_QUEUE_NAME,
+        "rocket-sense:replay-processing"
+    );
+    let raw_ids: Vec<Option<String>> = sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT apalis.replay_job_replay_id(job)
+        FROM apalis.jobs
+        WHERE job_type = 'rocket-sense:replay-processing'
+          AND status IN ('Pending', 'Queued', 'Running')
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .context("failed to load active queued replay processing jobs")?;
+
+    Ok(raw_ids
+        .into_iter()
+        .flatten()
+        .filter_map(|id| Uuid::parse_str(&id).ok())
+        .collect())
+}
+
+fn filter_unseen_replay_ids(
+    replay_ids: Vec<Uuid>,
+    already_queued: &mut HashSet<Uuid>,
+) -> Vec<Uuid> {
+    replay_ids
+        .into_iter()
+        .filter(|replay_id| already_queued.insert(*replay_id))
+        .collect()
+}
+
+async fn enqueue_replay_processing_batch(
+    pool: &PgPool,
+    replay_ids: Vec<Uuid>,
+    force: bool,
+    priority: i32,
+) -> Result<usize> {
+    if replay_ids.is_empty() {
+        return Ok(0);
+    }
+
+    // Load active queued replay IDs once instead of issuing an EXISTS check per
+    // replay, eliminating O(N^2) scans during bulk reprocess / startup recovery.
+    let mut already_queued = load_active_queued_replay_ids(pool).await?;
+    let to_enqueue = filter_unseen_replay_ids(replay_ids, &mut already_queued);
+    if to_enqueue.is_empty() {
+        return Ok(0);
+    }
+
+    let mut backend = replay_processing_storage(pool);
+    for chunk in to_enqueue.chunks(ENQUEUE_BATCH_SIZE) {
+        let tasks: Vec<_> = chunk
+            .iter()
+            .copied()
+            .map(|replay_id| {
+                Task::new_with_ctx(
+                    ReplayProcessingJob { replay_id, force },
+                    PgContext::new().with_priority(priority),
+                )
+            })
+            .collect();
+        backend
+            .push_all(futures::stream::iter(tasks))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to enqueue batch of {} replay processing jobs",
+                    chunk.len()
+                )
+            })?;
+    }
+
+    Ok(to_enqueue.len())
 }
 
 // Producer-side handle, used only to `push` new jobs onto the queue. The
@@ -328,14 +417,9 @@ pub(super) async fn enqueue_unfinished_replay_processing(pool: &PgPool) -> Resul
     .fetch_all(pool)
     .await
     .context("failed to list unfinished replay processing targets")?;
-    let enqueued_replays = replay_ids.len();
-    for replay_id in replay_ids {
-        // Resume backlog: below live uploads (no one is waiting on the original
-        // request) but above reprocess.
-        enqueue_replay_processing_job_inner(pool, replay_id, false, RESUME_JOB_PRIORITY).await?;
-    }
-
-    Ok(enqueued_replays)
+    // Resume backlog: below live uploads (no one is waiting on the original
+    // request) but above reprocess.
+    enqueue_replay_processing_batch(pool, replay_ids, false, RESUME_JOB_PRIORITY).await
 }
 
 pub async fn upsert_replay_preflight_metadata(
@@ -363,12 +447,8 @@ pub async fn enqueue_replay_reprocessing(
     // Enqueue durable force-reprocess jobs onto the apalis queue rather than
     // running an in-process batch: progress is persisted in postgres, survives
     // server restarts, and is drained by the worker fleet (scale to parallelize).
-    let mut enqueued_replays = 0usize;
-    for replay_id in replay_ids {
-        if enqueue_replay_reprocessing_job(pool, replay_id).await? {
-            enqueued_replays += 1;
-        }
-    }
+    let enqueued_replays =
+        enqueue_replay_processing_batch(pool, replay_ids, true, REPROCESS_JOB_PRIORITY).await?;
 
     Ok(ReplayReprocessSummary {
         matched_replays,
