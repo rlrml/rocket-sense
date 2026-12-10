@@ -353,13 +353,16 @@ async fn persist_analysis_output(
     let replay_players = upsert_replay_search_metadata(pool, replay_id, &metadata).await?;
     let event_type_ids = ensure_event_types(pool, &indexed_events).await?;
 
-    let mut tx = pool
-        .begin()
+    let mut conn = pool
+        .acquire()
         .await
-        .context("failed to begin replay persistence transaction")?;
-    insert_replay_object(&mut tx, replay_id, "event_stream", &stored_event_stream).await?;
+        .context("failed to acquire database connection for replay persistence")?;
+    // Commit the stream object references before the transaction: if it rolls
+    // back, the failed run must still point at its object so superseded-stream
+    // GC can delete it (see `event_stream_gc`).
+    insert_replay_object(&mut conn, replay_id, "event_stream", &stored_event_stream).await?;
     update_analysis_run_event_stream(
-        &mut tx,
+        &mut conn,
         analysis_run_id,
         &stored_event_stream.key,
         &stored_event_stream.sha256,
@@ -368,6 +371,10 @@ async fn persist_analysis_output(
         stored_event_stream.storage_byte_size,
     )
     .await?;
+
+    let mut tx = sqlx::Connection::begin(&mut *conn)
+        .await
+        .context("failed to begin replay persistence transaction")?;
     insert_player_replay_positioning_from_events_with_conn(
         &mut tx,
         analysis_run_id,
@@ -413,6 +420,7 @@ async fn persist_analysis_output(
     tx.commit()
         .await
         .context("failed to commit replay persistence transaction")?;
+    drop(conn);
 
     if carried_reviews > 0 {
         tracing::info!(
