@@ -15,6 +15,7 @@ export const mechanicEventTypes = [
   "double_tap",
   "one_timer",
   "pass",
+  "pinch",
   "ball_carry",
   "controlled_play",
   "rush",

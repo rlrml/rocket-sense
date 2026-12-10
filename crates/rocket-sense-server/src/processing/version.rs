@@ -1,6 +1,6 @@
 use super::DEFAULT_EXTRACTOR_NAME;
 
-pub(crate) const EVENT_STREAM_SCHEMA_VERSION: &str = "rocket-sense-event-stream:v16";
+pub(crate) const EVENT_STREAM_SCHEMA_VERSION: &str = "rocket-sense-event-stream:v17";
 
 pub(crate) fn subtr_actor_version() -> &'static str {
     option_env!("SUBTR_ACTOR_VERSION").unwrap_or("unknown")
@@ -83,6 +83,13 @@ pub(crate) const EVENT_STREAM_SCHEMA_CHANGELOG: &[(&str, &str)] = &[
         "subtr-actor 1.5.0 replaces the heuristic whiff detector with a learned \
          classifier that emits clean whiffs and disrupted attempts separately; \
          reprocess to replace whiff events and counts.",
+    ),
+    (
+        "rocket-sense-event-stream:v17",
+        "subtr-actor 3.1.1 adds pinch detection and pinch goal tags, Musty and \
+         Breezi flick classification, per-arena geometry and boost pad layouts \
+         for alternate modes, speed-flip quality and dodge-cancel physics, and \
+         refined half-flip/double-tap/pass/carry detection.",
     ),
 ];
 

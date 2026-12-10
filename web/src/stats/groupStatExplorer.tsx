@@ -76,6 +76,7 @@ const STAT_KEY_CATEGORY: Record<string, string> = {
   bump: "Touches",
   flick: "Ground Play",
   musty_flick: "Ground Play",
+  pinch: "Touches",
   speed_flip: "Movement",
   wavedash: "Movement",
   half_flip: "Movement",

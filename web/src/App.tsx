@@ -7992,6 +7992,7 @@ const mechanicEventTypeKeys = new Set([
   "musty_flick",
   "one_timer",
   "pass",
+  "pinch",
   "speed_flip",
   "wall_aerial",
   "wavedash",

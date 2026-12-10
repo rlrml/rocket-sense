@@ -440,6 +440,7 @@ fn mechanic_timeline_kind(event_type: &str) -> Option<String> {
             | "musty_flick"
             | "one_timer"
             | "pass"
+            | "pinch"
             | "speed_flip"
             | "wall_aerial"
             | "wavedash"
