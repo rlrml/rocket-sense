@@ -253,7 +253,7 @@ fn dynamic_metric_families_emit_expected_key_expressions_for_both_grains() {
         assert!(goal_tag_sql.contains(&format!("FROM {table} a")));
         assert!(goal_tag_sql.contains("'goaltag:' || k.kind AS metric_key"));
         assert!(goal_tag_sql.contains("unnest($3::text[])"));
-        assert!(goal_tag_sql.contains(&format!("LEFT JOIN {TEMP_PL_GOAL_TAG_COUNTS} gtc")));
+        assert!(goal_tag_sql.contains(&format!("LEFT JOIN {TEMP_GOAL_TAG_COUNTS} gtc")));
 
         let stat_facts_sql = SharedMetricFamily::StatFacts.base_sql(table);
         assert!(stat_facts_sql.contains(&format!("FROM {table} a")));
@@ -263,14 +263,14 @@ fn dynamic_metric_families_emit_expected_key_expressions_for_both_grains() {
 }
 
 #[test]
-fn goal_tag_counts_query_is_scoped_to_playlist_appearances_not_full_replays_table() {
+fn goal_tag_counts_query_is_scoped_to_window_appearances_not_full_replays_table() {
     assert!(
-        GOAL_TAG_COUNTS_INSERT_SQL.contains("FROM _rb_pl_appearances"),
-        "goal_tag_counts must derive its replay set from _rb_pl_appearances"
+        GOAL_TAG_COUNTS_INSERT_SQL.contains("FROM _rb_appearances"),
+        "goal_tag_counts must derive its replay set from _rb_appearances"
     );
     assert!(
-        GOAL_TAG_COUNTS_INSERT_SQL.contains("JOIN _rb_pl_appearances pa"),
-        "goal_tag_counts must restrict scorers to _rb_pl_appearances before reading payloads"
+        GOAL_TAG_COUNTS_INSERT_SQL.contains("JOIN _rb_appearances pa"),
+        "goal_tag_counts must restrict scorers to _rb_appearances before reading payloads"
     );
     assert!(
         GOAL_TAG_COUNTS_INSERT_SQL.contains("AND ev.replay_id = pr.replay_id")
@@ -527,8 +527,8 @@ fn chunk_sizes_are_small_and_bounded() {
 }
 
 /// End-to-end PostgreSQL verification for the partitioned refresh:
-/// - `goal_tag_counts` is strictly scoped to the window and playlist partition
-///   (out-of-window and other-playlist goal tags never leak across partitions).
+/// - `goal_tag_counts` is scoped to the window: out-of-window kinds never
+///   appear, while every in-window kind is 0-filled across all playlists.
 /// - `CalcStyle::PerPlayer` (`MIN_PLAYER_GAMES` gating) works across partitioned
 ///   passes and multiple sequential windows (`ON COMMIT DROP` temp tables clean
 ///   up cleanly between windows).
@@ -740,13 +740,37 @@ async fn partitioned_refresh_scopes_goal_tags_and_supports_per_player_multi_wind
         !has_metric("rolling-6m", "ranked-2v2", "player", "goaltag:ancient_tag").await,
         "out-of-window goal tags must not leak into rolling-6m"
     );
-    assert!(
-        !has_metric("rolling-6m", "ranked-2v2", "player", "goaltag:duel_only").await,
-        "other-playlist goal tags must not leak into ranked-2v2"
-    );
     assert!(has_metric("rolling-6m", "ranked-1v1", "player", "goaltag:duel_only").await);
-    assert!(!has_metric("rolling-6m", "ranked-1v1", "player", "goaltag:aerial").await);
     assert!(!has_metric("rolling-6m", "ranked-1v1", "player", "goaltag:ancient_tag").await);
+
+    let goal_tag_mean = |playlist: &str, metric: &str| {
+        let pool = pool.clone();
+        let (playlist, metric) = (playlist.to_owned(), metric.to_owned());
+        async move {
+            let mean: Option<f64> = sqlx::query_scalar(
+                "SELECT mean_per_active_minute FROM rank_benchmark_stats \
+                 WHERE window_key = 'rolling-6m' AND playlist_group_key = $1 \
+                   AND grain = 'player' AND rank_grouping = 'tier' AND rank_value = 12 \
+                   AND outcome = 'all' AND metric_key = $2",
+            )
+            .bind(&playlist)
+            .bind(&metric)
+            .fetch_one(&pool)
+            .await
+            .expect("goal tag stat row");
+            mean
+        }
+    };
+    // In-window kinds are 0-filled in playlists where nobody scored them.
+    assert_eq!(
+        goal_tag_mean("ranked-1v1", "goaltag:aerial").await,
+        Some(0.0)
+    );
+    assert_eq!(
+        goal_tag_mean("ranked-2v2", "goaltag:duel_only").await,
+        Some(0.0)
+    );
+    assert!(goal_tag_mean("ranked-2v2", "goaltag:aerial").await.unwrap() > 0.0);
 
     // Second pass: PerPlayer across TWO windows in one call (verifying
     // MIN_PLAYER_GAMES gating + clean temp-table reuse across windows).

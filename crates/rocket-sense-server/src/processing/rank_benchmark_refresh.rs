@@ -31,7 +31,7 @@ const TEMP_PL_APPEARANCES: &str = "_rb_pl_appearances";
 const TEMP_PL_QUALIFYING_PLAYERS: &str = "_rb_pl_qualifying_players";
 const TEMP_PL_TEAM_UNITS: &str = "_rb_pl_team_units";
 const TEMP_PL_TEAM_APPEARANCES: &str = "_rb_pl_team_appearances";
-const TEMP_PL_GOAL_TAG_COUNTS: &str = "_rb_pl_goal_tag_counts";
+const TEMP_GOAL_TAG_COUNTS: &str = "_rb_goal_tag_counts";
 
 /// A [`BenchmarkWindow`] resolved against the database into concrete bounds and
 /// a display label, ready to drive both the predicate and the
@@ -243,17 +243,18 @@ WHERE EXISTS (
 ORDER BY et.id
 "#;
 
-/// Populate `_rb_pl_goal_tag_counts` for the current window + playlist
-/// partition only. Joins through `_rb_pl_appearances` so `play_events` and
-/// `play_event_payloads` are scanned ONLY for qualifying canonical replays and
-/// qualifying scorers in the active window + playlist (never the full DB).
+/// Populate `_rb_goal_tag_counts` once per window. Joins through
+/// `_rb_appearances` so `play_events` and `play_event_payloads` are scanned ONLY
+/// for qualifying canonical replays and qualifying scorers in the active window
+/// (never the full DB). The kinds found here form the window-wide `goaltag:*`
+/// universe, 0-filled across every playlist partition.
 const GOAL_TAG_COUNTS_INSERT_SQL: &str = r#"
-INSERT INTO _rb_pl_goal_tag_counts (
+INSERT INTO _rb_goal_tag_counts (
     analysis_run_id, replay_id, player_subject_id, kind, goals
 )
 WITH pl_replays AS (
     SELECT DISTINCT analysis_run_id, replay_id
-    FROM _rb_pl_appearances
+    FROM _rb_appearances
 )
 SELECT ev.analysis_run_id,
        scorer_rp.replay_id,
@@ -270,7 +271,7 @@ JOIN play_event_subjects scorer
   ON scorer.event_id = ev.id
  AND scorer.role = 'scorer'
 JOIN replay_players scorer_rp ON scorer_rp.id = scorer.replay_player_id
-JOIN _rb_pl_appearances pa
+JOIN _rb_appearances pa
   ON pa.analysis_run_id = ev.analysis_run_id
  AND pa.replay_id = scorer_rp.replay_id
  AND pa.player_subject_id = concat(scorer_rp.platform, ':', scorer_rp.platform_player_id)
@@ -544,7 +545,7 @@ impl SharedMetricFamily {
                        a.non_demo_active_seconds AS denom_non_demo
                 FROM {appearances_table} a
                 CROSS JOIN unnest($3::text[]) AS k(kind)
-                LEFT JOIN {TEMP_PL_GOAL_TAG_COUNTS} gtc
+                LEFT JOIN {TEMP_GOAL_TAG_COUNTS} gtc
                   ON gtc.analysis_run_id = a.analysis_run_id
                  AND gtc.replay_id = a.replay_id
                  AND gtc.player_subject_id = a.player_subject_id
@@ -1283,7 +1284,7 @@ async fn create_window_temp_tables(tx: &mut sqlx::Transaction<'_, Postgres>) -> 
         ),
         format!(
             r#"
-            CREATE TEMP TABLE {TEMP_PL_GOAL_TAG_COUNTS} (
+            CREATE TEMP TABLE {TEMP_GOAL_TAG_COUNTS} (
                 analysis_run_id uuid NOT NULL,
                 replay_id uuid NOT NULL,
                 player_subject_id text NOT NULL,
@@ -1293,7 +1294,7 @@ async fn create_window_temp_tables(tx: &mut sqlx::Transaction<'_, Postgres>) -> 
             "#
         ),
         format!(
-            "CREATE INDEX _rb_pl_goal_tag_counts_lookup_idx ON {TEMP_PL_GOAL_TAG_COUNTS} (kind, analysis_run_id, replay_id, player_subject_id)"
+            "CREATE INDEX _rb_goal_tag_counts_lookup_idx ON {TEMP_GOAL_TAG_COUNTS} (kind, analysis_run_id, replay_id, player_subject_id)"
         ),
     ];
 
@@ -1425,6 +1426,28 @@ async fn populate_window_appearances(
     Ok(inserted)
 }
 
+/// Materialize the window's goal-tag counts once and return its distinct kinds.
+async fn populate_window_goal_tag_counts(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+) -> Result<Vec<String>> {
+    let rows = sqlx::query(GOAL_TAG_COUNTS_INSERT_SQL)
+        .execute(&mut **tx)
+        .await
+        .context("materializing window goal tag counts")?
+        .rows_affected();
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    sqlx::query(&format!("ANALYZE {TEMP_GOAL_TAG_COUNTS}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT DISTINCT kind FROM {TEMP_GOAL_TAG_COUNTS} ORDER BY kind"
+    ))
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
 /// Compute and stage all player-grain and team-grain stats and population rows
 /// for a single `playlist_group_key` partition.
 async fn refresh_playlist_partition(
@@ -1432,12 +1455,13 @@ async fn refresh_playlist_partition(
     window_key: &str,
     playlist_group_key: &str,
     event_type_ids: &[i32],
+    goal_tag_kinds: &[String],
     calc: CalcStyle,
 ) -> Result<()> {
     // Reset per-playlist staging tables.
     sqlx::query(&format!(
         "TRUNCATE {TEMP_PL_APPEARANCES}, {TEMP_PL_QUALIFYING_PLAYERS}, \
-         {TEMP_PL_TEAM_UNITS}, {TEMP_PL_TEAM_APPEARANCES}, {TEMP_PL_GOAL_TAG_COUNTS}"
+         {TEMP_PL_TEAM_UNITS}, {TEMP_PL_TEAM_APPEARANCES}"
     ))
     .execute(&mut **tx)
     .await?;
@@ -1597,25 +1621,6 @@ async fn refresh_playlist_partition(
             .await
             .with_context(|| format!("staging team population for {playlist_group_key}"))?;
     }
-
-    // 5. Materialize scoped goal-tag counts for this playlist partition once.
-    let goal_tag_rows = sqlx::query(GOAL_TAG_COUNTS_INSERT_SQL)
-        .execute(&mut **tx)
-        .await
-        .with_context(|| format!("materializing goal tag counts for {playlist_group_key}"))?
-        .rows_affected();
-    let goal_tag_kinds: Vec<String> = if goal_tag_rows > 0 {
-        sqlx::query(&format!("ANALYZE {TEMP_PL_GOAL_TAG_COUNTS}"))
-            .execute(&mut **tx)
-            .await?;
-        sqlx::query_scalar(&format!(
-            "SELECT DISTINCT kind FROM {TEMP_PL_GOAL_TAG_COUNTS} ORDER BY kind"
-        ))
-        .fetch_all(&mut **tx)
-        .await?
-    } else {
-        Vec::new()
-    };
 
     tracing::debug!(
         window_key,
@@ -1864,12 +1869,15 @@ async fn refresh_rank_benchmark_window(
             .await?
     };
 
+    let goal_tag_kinds = populate_window_goal_tag_counts(&mut tx).await?;
+
     tracing::info!(
         window = %resolved.window_key,
         calc = calc.as_str(),
         appearances = total_appearances,
         playlists = playlists.len(),
         event_types = event_type_ids.len(),
+        goal_tag_kinds = goal_tag_kinds.len(),
         "starting partitioned rank benchmark refresh"
     );
 
@@ -1879,6 +1887,7 @@ async fn refresh_rank_benchmark_window(
             &resolved.window_key,
             playlist_group_key,
             &event_type_ids,
+            &goal_tag_kinds,
             calc,
         )
         .await
