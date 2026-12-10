@@ -105,7 +105,111 @@ async fn local_storage_can_store_identity_objects() {
     assert_eq!(stored.key, "objects/sample.bin");
     assert_eq!(stored.storage_encoding, StorageEncoding::Identity);
     assert_eq!(stored.storage_byte_size, stored.byte_size);
+    assert_eq!(stored.sha256, sha256_hex(&bytes));
+    assert_eq!(stored.storage_sha256, stored.sha256);
     assert_eq!(storage.get(&stored.key).await.unwrap(), bytes);
+
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn local_storage_writes_atomically_and_leaves_no_temp_files() {
+    let root = std::env::temp_dir().join(format!("rocket-sense-storage-{}", uuid::Uuid::now_v7()));
+    let storage = LocalStorage::new(&root);
+    let first = Bytes::from(vec![b'x'; 16 * 1024]);
+    let second = Bytes::from(vec![b'y'; 32 * 1024]);
+
+    let stored_first = storage
+        .put_with_encoding("objects/atomic.bin", first, None, StorageEncoding::Gzip)
+        .await
+        .expect("first write should succeed");
+    assert_eq!(stored_first.key, "objects/atomic.bin.gz");
+
+    let stored_second = storage
+        .put_with_encoding(
+            "objects/atomic.bin",
+            second.clone(),
+            None,
+            StorageEncoding::Gzip,
+        )
+        .await
+        .expect("overwrite should succeed");
+    assert_eq!(stored_second.key, "objects/atomic.bin.gz");
+    assert_eq!(stored_second.sha256, sha256_hex(&second));
+    assert_ne!(stored_second.storage_sha256, stored_second.sha256);
+    assert_eq!(storage.get(&stored_second.key).await.unwrap(), second);
+
+    let mut entries = tokio::fs::read_dir(root.join("objects")).await.unwrap();
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next_entry().await.unwrap() {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    assert_eq!(names, vec!["atomic.bin.gz".to_owned()]);
+
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn local_storage_cleans_up_temp_file_when_rename_fails() {
+    let root = std::env::temp_dir().join(format!("rocket-sense-storage-{}", uuid::Uuid::now_v7()));
+    let storage = LocalStorage::new(&root);
+    // Create a directory at the target file path so `fs::rename` fails.
+    let conflicting_dir = root.join("objects/conflict.bin.zst");
+    tokio::fs::create_dir_all(&conflicting_dir).await.unwrap();
+
+    let err = storage
+        .put("objects/conflict.bin", Bytes::from_static(b"payload"), None)
+        .await
+        .expect_err("rename over directory should fail");
+    assert!(matches!(err, StorageError::Write { .. }));
+
+    let mut entries = tokio::fs::read_dir(root.join("objects")).await.unwrap();
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next_entry().await.unwrap() {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    assert_eq!(names, vec!["conflict.bin.zst".to_owned()]);
+
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn local_storage_handles_concurrent_writes_to_same_key() {
+    let root = std::env::temp_dir().join(format!("rocket-sense-storage-{}", uuid::Uuid::now_v7()));
+    let storage = std::sync::Arc::new(LocalStorage::new(&root));
+    let payloads: Vec<Bytes> = (0u8..8)
+        .map(|byte| Bytes::from(vec![byte; 32 * 1024]))
+        .collect();
+
+    let mut handles = Vec::new();
+    for payload in payloads.clone() {
+        let storage = std::sync::Arc::clone(&storage);
+        handles.push(tokio::spawn(async move {
+            storage.put("objects/shared.bin", payload, None).await
+        }));
+    }
+
+    let mut stored_key = None;
+    for handle in handles {
+        let stored = handle
+            .await
+            .unwrap()
+            .expect("concurrent put should succeed");
+        stored_key = Some(stored.key);
+    }
+
+    let final_bytes = storage.get(stored_key.as_deref().unwrap()).await.unwrap();
+    assert!(
+        payloads.contains(&final_bytes),
+        "final object should match one complete writer payload"
+    );
+
+    let mut entries = tokio::fs::read_dir(root.join("objects")).await.unwrap();
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next_entry().await.unwrap() {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    assert_eq!(names, vec!["shared.bin.zst".to_owned()]);
 
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
