@@ -15,19 +15,23 @@ use rocket_sense_mistakes::{
     model::ModelSet,
     pipeline::predict_mistakes,
     profile::DetectorProfile,
-    subtr_adapter::{player_track_keys, replay_view_from_raw, RawReplayData},
+    subtr_adapter::{
+        frame_index_for_rebased_time, player_track_keys_from_replay_data,
+        replay_view_from_replay_data,
+    },
 };
-use rocket_sense_storage::{sha256_hex, ObjectStorage, StorageEncoding};
+use rocket_sense_storage::{ObjectStorage, StorageEncoding};
+use serde::Deserialize;
 use serde_json::{Map, Value};
-use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Read,
     sync::{Arc, OnceLock},
 };
 use subtr_actor::{
-    Collector, EventCategory, PlayerInfo, ReplayDataCollector, ReplayMeta, ReplayProcessor,
-    ReplayStatsTimelineScaffold, StatsTimelineEventCollector,
+    Collector, EventCategory, PlayerInfo, ReplayData, ReplayDataCollector, ReplayMeta,
+    ReplayProcessor, ReplayStatsTimelineScaffold, StatsTimelineEventCollector,
 };
 use uuid::Uuid;
 
@@ -67,6 +71,8 @@ pub(crate) use version::{
 
 #[cfg(test)]
 use crate::rank_benchmark::{BenchmarkWindow, CalcStyle};
+#[cfg(test)]
+use rocket_sense_storage::sha256_hex;
 #[cfg(test)]
 use version::{compute_staleness, CurrentProcessingVersion};
 
@@ -328,71 +334,102 @@ async fn persist_analysis_output(
     file_sha256: &str,
     output: ReplayAnalysisOutput,
 ) -> Result<()> {
-    let event_stream_bytes = serde_json::to_vec(&output.event_stream)
+    let ReplayAnalysisOutput {
+        event_stream,
+        indexed_events,
+        metadata,
+        boost_tracks,
+    } = output;
+    let event_stream_bytes = tokio::task::spawn_blocking(move || serde_json::to_vec(&event_stream))
+        .await
+        .context("replay event stream serialization task panicked")?
         .context("failed to serialize replay event stream")?;
-    let event_stream_sha256 = sha256_hex(&event_stream_bytes);
     let event_stream_key = event_stream_object_key(file_sha256, analysis_run_id);
     let stored_event_stream = storage
         .put(&event_stream_key, Bytes::from(event_stream_bytes), None)
         .await
         .context("failed to write replay event stream object")?;
 
-    insert_replay_object(pool, replay_id, "event_stream", &stored_event_stream).await?;
+    let replay_players = upsert_replay_search_metadata(pool, replay_id, &metadata).await?;
+    let event_type_ids = ensure_event_types(pool, &indexed_events).await?;
+
+    let mut tx = pool
+        .begin()
+        .await
+        .context("failed to begin replay persistence transaction")?;
+    insert_replay_object(&mut tx, replay_id, "event_stream", &stored_event_stream).await?;
     update_analysis_run_event_stream(
-        pool,
+        &mut tx,
         analysis_run_id,
         &stored_event_stream.key,
-        &event_stream_sha256,
+        &stored_event_stream.sha256,
         stored_event_stream.byte_size,
         stored_event_stream.storage_encoding,
         stored_event_stream.storage_byte_size,
     )
     .await?;
-    let replay_players = upsert_replay_search_metadata(pool, replay_id, &output.metadata).await?;
-    let event_type_ids = ensure_event_types(pool, &output.indexed_events).await?;
-    insert_player_replay_positioning_from_events(
-        pool,
+    insert_player_replay_positioning_from_events_with_conn(
+        &mut tx,
         analysis_run_id,
         replay_id,
-        &output.indexed_events,
-        &output.metadata,
+        &indexed_events,
+        &metadata,
         &replay_players,
     )
     .await?;
     insert_play_events(
-        pool,
+        &mut tx,
         analysis_run_id,
         replay_id,
-        &output.indexed_events,
+        &indexed_events,
         &event_type_ids,
         &replay_players,
     )
     .await?;
-    insert_boost_accumulation_tracks(pool, analysis_run_id, replay_id, &output.boost_tracks)
-        .await?;
-    insert_player_replay_stat_facts(pool, analysis_run_id, replay_id).await?;
-    insert_player_replay_event_counts(pool, analysis_run_id, replay_id).await?;
+    insert_boost_accumulation_tracks(&mut tx, analysis_run_id, replay_id, &boost_tracks).await?;
+    insert_player_replay_stat_facts(&mut tx, analysis_run_id, replay_id).await?;
+    insert_player_replay_event_counts_with_conn(&mut tx, analysis_run_id, replay_id).await?;
     insert_player_replay_first_man_stints_from_events(
-        pool,
+        &mut tx,
         analysis_run_id,
         replay_id,
-        &output.indexed_events,
-        &output.metadata,
+        &indexed_events,
+        &metadata,
         &replay_players,
     )
     .await?;
-    insert_player_replay_movement_from_events(
-        pool,
-        analysis_run_id,
-        replay_id,
-        &output.indexed_events,
-    )
-    .await?;
-    insert_player_replay_touch_breakdowns(pool, analysis_run_id, replay_id).await?;
-    insert_player_replay_possession(pool, analysis_run_id, replay_id).await?;
-    insert_replay_team_control(pool, analysis_run_id, replay_id).await?;
-    insert_player_replay_boost(pool, analysis_run_id, replay_id).await?;
-    insert_player_replay_kickoff(pool, analysis_run_id, replay_id).await?;
+    insert_player_replay_movement_from_events(&mut tx, analysis_run_id, replay_id, &indexed_events)
+        .await?;
+    insert_player_replay_touch_breakdowns_with_conn(&mut tx, analysis_run_id, replay_id).await?;
+    insert_player_replay_possession_with_conn(&mut tx, analysis_run_id, replay_id).await?;
+    insert_replay_team_control_with_conn(&mut tx, analysis_run_id, replay_id).await?;
+    insert_player_replay_boost_with_conn(&mut tx, analysis_run_id, replay_id, Some(&boost_tracks))
+        .await?;
+    insert_player_replay_kickoff_with_conn(&mut tx, analysis_run_id, replay_id).await?;
+    let carried_reviews = carry_forward_event_reviews(&mut tx, replay_id, analysis_run_id).await?;
+    mark_analysis_run_succeeded(&mut tx, analysis_run_id).await?;
+    mark_replay_parse_succeeded(&mut tx, replay_id, analysis_run_id).await?;
+    let pruned_events = prune_superseded_run_events(&mut tx, replay_id, analysis_run_id).await?;
+    tx.commit()
+        .await
+        .context("failed to commit replay persistence transaction")?;
+
+    if carried_reviews > 0 {
+        tracing::info!(
+            %replay_id,
+            %analysis_run_id,
+            carried_reviews,
+            "carried forward replay event reviews"
+        );
+    }
+    if pruned_events > 0 {
+        tracing::info!(
+            %replay_id,
+            %analysis_run_id,
+            pruned_events,
+            "pruned play events from superseded analysis runs"
+        );
+    }
     // Dense per-frame streams are no longer written to `play_events` at all
     // (see MATERIALIZED_DENSE_SOURCE_STREAMS / should_persist_play_event); the
     // materializers above consume them straight from the in-memory event list.
@@ -408,26 +445,6 @@ async fn persist_analysis_output(
             %analysis_run_id,
             dropped_dense_events,
             "deleted materialized dense-stream play events"
-        );
-    }
-    let carried_reviews = carry_forward_event_reviews(pool, replay_id, analysis_run_id).await?;
-    if carried_reviews > 0 {
-        tracing::info!(
-            %replay_id,
-            %analysis_run_id,
-            carried_reviews,
-            "carried forward replay event reviews"
-        );
-    }
-    mark_analysis_run_succeeded(pool, analysis_run_id).await?;
-    mark_replay_parse_succeeded(pool, replay_id, analysis_run_id).await?;
-    let pruned_events = prune_superseded_run_events(pool, replay_id, analysis_run_id).await?;
-    if pruned_events > 0 {
-        tracing::info!(
-            %replay_id,
-            %analysis_run_id,
-            pruned_events,
-            "pruned play events from superseded analysis runs"
         );
     }
     // Best-effort: stream object deletion is idempotent and retried by the
@@ -500,8 +517,16 @@ pub(crate) async fn process_client_scaffold(
     });
 
     let result = async {
-        let output =
-            replay_analysis_output_from_scaffold_json(&scaffold, source_block, Some(file_sha256))?;
+        let mistake_file_sha256 = file_sha256.to_owned();
+        let output = tokio::task::spawn_blocking(move || {
+            replay_analysis_output_from_scaffold_json(
+                &scaffold,
+                source_block,
+                Some(&mistake_file_sha256),
+            )
+        })
+        .await
+        .context("client scaffold analysis task panicked")??;
         persist_analysis_output(
             pool,
             storage,
@@ -525,7 +550,7 @@ pub(crate) async fn process_client_scaffold(
 }
 
 async fn insert_player_replay_stat_facts(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
@@ -534,14 +559,14 @@ async fn insert_player_replay_stat_facts(
     )
     .bind(analysis_run_id)
     .bind(replay_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to clear player replay stat facts")?;
 
-    insert_ball_opponent_half_facts(pool, analysis_run_id, replay_id).await?;
-    insert_ball_advance_facts(pool, analysis_run_id, replay_id).await?;
-    insert_possession_time_facts(pool, analysis_run_id, replay_id).await?;
-    insert_touch_count_facts(pool, analysis_run_id, replay_id).await?;
+    insert_ball_opponent_half_facts(&mut *conn, analysis_run_id, replay_id).await?;
+    insert_ball_advance_facts(&mut *conn, analysis_run_id, replay_id).await?;
+    insert_possession_time_facts(&mut *conn, analysis_run_id, replay_id).await?;
+    insert_touch_count_facts(&mut *conn, analysis_run_id, replay_id).await?;
     Ok(())
 }
 
@@ -550,19 +575,31 @@ async fn insert_player_replay_event_counts(
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("failed to acquire database connection for event counts")?;
+    insert_player_replay_event_counts_with_conn(&mut conn, analysis_run_id, replay_id).await
+}
+
+async fn insert_player_replay_event_counts_with_conn(
+    conn: &mut PgConnection,
+    analysis_run_id: Uuid,
+    replay_id: Uuid,
+) -> Result<()> {
     sqlx::query(
         "DELETE FROM player_replay_event_counts WHERE analysis_run_id = $1 AND replay_id = $2",
     )
     .bind(analysis_run_id)
     .bind(replay_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to clear player replay event counts")?;
 
     sqlx::query(INSERT_PLAYER_REPLAY_EVENT_COUNTS_SQL)
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to insert player replay event counts")?;
     Ok(())
@@ -708,7 +745,7 @@ fn first_man_stint_events(
 /// per stint since there is no play_events row to reference (the column is only
 /// part of the dedup primary key).
 async fn insert_player_replay_first_man_stints_from_events(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
     events: &[IndexedEvent],
@@ -720,7 +757,7 @@ async fn insert_player_replay_first_man_stints_from_events(
     )
     .bind(analysis_run_id)
     .bind(replay_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to clear player replay first-man stints")?;
 
@@ -776,7 +813,7 @@ async fn insert_player_replay_first_man_stints_from_events(
         query.push(" ON CONFLICT DO NOTHING");
         query
             .build()
-            .execute(pool)
+            .execute(&mut *conn)
             .await
             .context("failed to insert player replay first-man stints from in-memory events")?;
     }
@@ -977,12 +1014,35 @@ async fn insert_player_replay_positioning_from_events(
     metadata: &ReplaySearchMetadata,
     replay_players: &HashMap<String, Uuid>,
 ) -> Result<()> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("failed to acquire database connection for positioning materialization")?;
+    insert_player_replay_positioning_from_events_with_conn(
+        &mut conn,
+        analysis_run_id,
+        replay_id,
+        events,
+        metadata,
+        replay_players,
+    )
+    .await
+}
+
+async fn insert_player_replay_positioning_from_events_with_conn(
+    conn: &mut PgConnection,
+    analysis_run_id: Uuid,
+    replay_id: Uuid,
+    events: &[IndexedEvent],
+    metadata: &ReplaySearchMetadata,
+    replay_players: &HashMap<String, Uuid>,
+) -> Result<()> {
     sqlx::query(
         "DELETE FROM player_replay_positioning WHERE analysis_run_id = $1 AND replay_id = $2",
     )
     .bind(analysis_run_id)
     .bind(replay_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to clear player replay positioning")?;
 
@@ -1052,7 +1112,7 @@ async fn insert_player_replay_positioning_from_events(
     query.push(" ON CONFLICT DO NOTHING");
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to insert player replay positioning from in-memory events")?;
 
@@ -1441,7 +1501,7 @@ fn player_replay_movement_aggregates_from_events(
 /// appearance counts), with the aggregates supplied from memory instead of a
 /// `play_events` scan.
 async fn insert_player_replay_movement_from_events(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
     events: &[IndexedEvent],
@@ -1449,7 +1509,7 @@ async fn insert_player_replay_movement_from_events(
     sqlx::query("DELETE FROM player_replay_movement WHERE analysis_run_id = $1 AND replay_id = $2")
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to clear player replay movement")?;
 
@@ -1554,7 +1614,7 @@ async fn insert_player_replay_movement_from_events(
     );
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to insert player replay movement from in-memory events")?;
     Ok(())
@@ -1565,19 +1625,31 @@ async fn insert_player_replay_touch_breakdowns(
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("failed to acquire database connection for touch breakdowns")?;
+    insert_player_replay_touch_breakdowns_with_conn(&mut conn, analysis_run_id, replay_id).await
+}
+
+async fn insert_player_replay_touch_breakdowns_with_conn(
+    conn: &mut PgConnection,
+    analysis_run_id: Uuid,
+    replay_id: Uuid,
+) -> Result<()> {
     sqlx::query(
         "DELETE FROM player_replay_touch_breakdowns WHERE analysis_run_id = $1 AND replay_id = $2",
     )
     .bind(analysis_run_id)
     .bind(replay_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to clear player replay touch breakdowns")?;
 
     sqlx::query(INSERT_PLAYER_REPLAY_TOUCH_BREAKDOWNS_SQL)
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to insert player replay touch breakdowns")?;
     Ok(())
@@ -1631,17 +1703,29 @@ async fn insert_player_replay_kickoff(
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("failed to acquire database connection for kickoff materialization")?;
+    insert_player_replay_kickoff_with_conn(&mut conn, analysis_run_id, replay_id).await
+}
+
+async fn insert_player_replay_kickoff_with_conn(
+    conn: &mut PgConnection,
+    analysis_run_id: Uuid,
+    replay_id: Uuid,
+) -> Result<()> {
     sqlx::query("DELETE FROM player_replay_kickoff WHERE analysis_run_id = $1 AND replay_id = $2")
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to clear player replay kickoff")?;
 
     sqlx::query(INSERT_PLAYER_REPLAY_KICKOFF_SQL)
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to insert player replay kickoff")?;
     Ok(())
@@ -1696,19 +1780,31 @@ async fn insert_player_replay_possession(
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("failed to acquire database connection for possession materialization")?;
+    insert_player_replay_possession_with_conn(&mut conn, analysis_run_id, replay_id).await
+}
+
+async fn insert_player_replay_possession_with_conn(
+    conn: &mut PgConnection,
+    analysis_run_id: Uuid,
+    replay_id: Uuid,
+) -> Result<()> {
     sqlx::query(
         "DELETE FROM player_replay_possession WHERE analysis_run_id = $1 AND replay_id = $2",
     )
     .bind(analysis_run_id)
     .bind(replay_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to clear player replay possession")?;
 
     sqlx::query(INSERT_PLAYER_REPLAY_POSSESSION_SQL)
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to insert player replay possession")?;
     Ok(())
@@ -1754,17 +1850,29 @@ async fn insert_replay_team_control(
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("failed to acquire database connection for team control materialization")?;
+    insert_replay_team_control_with_conn(&mut conn, analysis_run_id, replay_id).await
+}
+
+async fn insert_replay_team_control_with_conn(
+    conn: &mut PgConnection,
+    analysis_run_id: Uuid,
+    replay_id: Uuid,
+) -> Result<()> {
     sqlx::query("DELETE FROM replay_team_control WHERE analysis_run_id = $1 AND replay_id = $2")
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to clear replay team control")?;
 
     sqlx::query(INSERT_REPLAY_TEAM_CONTROL_SQL)
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to insert replay team control")?;
     Ok(())
@@ -1854,10 +1962,23 @@ async fn insert_player_replay_boost(
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("failed to acquire database connection for boost materialization")?;
+    insert_player_replay_boost_with_conn(&mut conn, analysis_run_id, replay_id, None).await
+}
+
+async fn insert_player_replay_boost_with_conn(
+    conn: &mut PgConnection,
+    analysis_run_id: Uuid,
+    replay_id: Uuid,
+    in_memory_tracks: Option<&Value>,
+) -> Result<()> {
     sqlx::query("DELETE FROM player_replay_boost WHERE analysis_run_id = $1 AND replay_id = $2")
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to clear player replay boost")?;
 
@@ -1874,7 +1995,7 @@ async fn insert_player_replay_boost(
         "#,
     )
     .bind(replay_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .context("failed to load replay players for boost materialization")?;
 
@@ -1902,23 +2023,34 @@ async fn insert_player_replay_boost(
         );
     }
 
-    // Track-derived columns: deserialize the run's boost tracks and accumulate
-    // per player_id using the shared live helpers (band weights + last values).
+    // Track-derived columns: use in-memory tracks on the live processing path
+    // to avoid a JSONB read-back from Postgres, or load from
+    // `replay_boost_tracks` when backfilling existing runs.
     use crate::api::boost_materialization::{
         accumulate_player_boost_track, boost_track_replay_duration, BoostTracksResponse,
         PlayerBoostAccumulator,
     };
 
-    let tracks_json: Option<sqlx::types::Json<BoostTracksResponse>> = sqlx::query_scalar(
-        "SELECT tracks FROM replay_boost_tracks WHERE analysis_run_id = $1 AND replay_id = $2",
-    )
-    .bind(analysis_run_id)
-    .bind(replay_id)
-    .fetch_optional(pool)
-    .await
-    .context("failed to load replay boost tracks for materialization")?;
+    let tracks = match in_memory_tracks {
+        Some(value) => {
+            Some(BoostTracksResponse::deserialize(value).context(
+                "failed to deserialize in-memory replay boost tracks for materialization",
+            )?)
+        }
+        None => {
+            let tracks_json: Option<sqlx::types::Json<BoostTracksResponse>> = sqlx::query_scalar(
+                "SELECT tracks FROM replay_boost_tracks WHERE analysis_run_id = $1 AND replay_id = $2",
+            )
+            .bind(analysis_run_id)
+            .bind(replay_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to load replay boost tracks for materialization")?;
+            tracks_json.map(|sqlx::types::Json(tracks)| tracks)
+        }
+    };
 
-    if let Some(sqlx::types::Json(tracks)) = tracks_json {
+    if let Some(tracks) = tracks {
         let replay_duration = boost_track_replay_duration(&tracks);
         let mut per_player: HashMap<Uuid, PlayerBoostAccumulator> = HashMap::new();
         for track in &tracks.tracks {
@@ -1949,7 +2081,7 @@ async fn insert_player_replay_boost(
     let event_rows = sqlx::query(PLAYER_REPLAY_BOOST_EVENT_FIELDS_SQL)
         .bind(analysis_run_id)
         .bind(replay_id)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
         .context("failed to aggregate player replay boost event fields")?;
     for event_row in event_rows {
@@ -2043,7 +2175,7 @@ async fn insert_player_replay_boost(
     builder.push(" ON CONFLICT DO NOTHING");
     builder
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to insert player replay boost")?;
     Ok(())
@@ -2101,21 +2233,21 @@ pub async fn backfill_player_replay_boost(pool: &PgPool) -> Result<u64> {
 }
 
 async fn insert_ball_opponent_half_facts(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
     sqlx::query(INSERT_BALL_OPPONENT_HALF_FACTS_SQL)
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to insert ball opponent-half stat facts")?;
     Ok(())
 }
 
 async fn insert_ball_advance_facts(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
@@ -2167,14 +2299,14 @@ async fn insert_ball_advance_facts(
     )
     .bind(analysis_run_id)
     .bind(replay_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to insert ball-advance stat facts")?;
     Ok(())
 }
 
 async fn insert_possession_time_facts(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
@@ -2226,21 +2358,21 @@ async fn insert_possession_time_facts(
     )
     .bind(analysis_run_id)
     .bind(replay_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to insert possession-time stat facts")?;
     Ok(())
 }
 
 async fn insert_touch_count_facts(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
 ) -> Result<()> {
     sqlx::query(INSERT_TOUCH_COUNT_FACTS_SQL)
         .bind(analysis_run_id)
         .bind(replay_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to insert touch-count stat facts")?;
     Ok(())
@@ -2255,7 +2387,7 @@ async fn insert_touch_count_facts(
 /// themselves are kept as an audit trail (they also reference the per-run
 /// event stream objects in storage).
 async fn prune_superseded_run_events(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     replay_id: Uuid,
     canonical_analysis_run_id: Uuid,
 ) -> Result<u64> {
@@ -2270,7 +2402,7 @@ async fn prune_superseded_run_events(
     )
     .bind(replay_id)
     .bind(canonical_analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to prune superseded player replay stat facts")?;
 
@@ -2285,7 +2417,7 @@ async fn prune_superseded_run_events(
     )
     .bind(replay_id)
     .bind(canonical_analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to prune superseded player replay event counts")?;
 
@@ -2300,7 +2432,7 @@ async fn prune_superseded_run_events(
     )
     .bind(replay_id)
     .bind(canonical_analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to prune superseded player replay first-man stints")?;
 
@@ -2315,7 +2447,7 @@ async fn prune_superseded_run_events(
     )
     .bind(replay_id)
     .bind(canonical_analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to prune superseded player replay positioning")?;
 
@@ -2330,7 +2462,7 @@ async fn prune_superseded_run_events(
     )
     .bind(replay_id)
     .bind(canonical_analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to prune superseded player replay movement")?;
 
@@ -2345,7 +2477,7 @@ async fn prune_superseded_run_events(
     )
     .bind(replay_id)
     .bind(canonical_analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to prune superseded player replay touch breakdowns")?;
 
@@ -2360,7 +2492,7 @@ async fn prune_superseded_run_events(
     )
     .bind(replay_id)
     .bind(canonical_analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to prune superseded player replay possession")?;
 
@@ -2375,7 +2507,7 @@ async fn prune_superseded_run_events(
     )
     .bind(replay_id)
     .bind(canonical_analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to prune superseded player replay boost")?;
 
@@ -2390,7 +2522,7 @@ async fn prune_superseded_run_events(
     )
     .bind(replay_id)
     .bind(canonical_analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to prune superseded replay boost tracks")?;
 
@@ -2405,7 +2537,7 @@ async fn prune_superseded_run_events(
     )
     .bind(replay_id)
     .bind(canonical_analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to prune superseded play events")?;
 
@@ -2431,7 +2563,7 @@ struct CarryForwardEventReview {
 }
 
 async fn carry_forward_event_reviews(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     replay_id: Uuid,
     analysis_run_id: Uuid,
 ) -> Result<usize> {
@@ -2566,7 +2698,7 @@ async fn carry_forward_event_reviews(
     )
     .bind(replay_id)
     .bind(analysis_run_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .context("failed to find replay event reviews to carry forward")?;
 
@@ -2642,7 +2774,7 @@ async fn carry_forward_event_reviews(
     });
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to carry forward replay event reviews")?;
 
@@ -2653,47 +2785,75 @@ fn collect_replay_analysis(
     replay_bytes: Vec<u8>,
     mistake_file_sha256: Option<&str>,
 ) -> Result<ReplayAnalysisOutput> {
-    let replay = boxcars::ParserBuilder::new(&replay_bytes)
-        .must_parse_network_data()
-        .on_error_check_crc()
-        .parse()
-        .context("failed to parse replay")?;
+    // Parse and walk the replay inside an inner scope so both `replay_bytes`
+    // and the large `boxcars::Replay` network-frame AST are dropped before
+    // mistake detection, timeline serialization, and event indexing run.
+    let (timeline, replay_data) = {
+        let replay = boxcars::ParserBuilder::new(&replay_bytes)
+            .must_parse_network_data()
+            .on_error_check_crc()
+            .parse()
+            .context("failed to parse replay")?;
+        drop(replay_bytes);
 
-    // The canonical processing path needs both the compact stats timeline and
-    // the full ReplayData frame view used by mistake detection. Run both
-    // collectors through one ReplayProcessor pass so eager mistakes do not
-    // parse or walk the replay a second time. Narrow profile-timing backfills
-    // pass `None` and retain the cheaper stats-only path.
-    let (timeline, raw_replay_data) = if mistake_file_sha256.is_some() {
-        let mut processor = ReplayProcessor::new(&replay)
-            .map_err(|error| anyhow!("failed to initialize replay processor: {error:?}"))?;
-        let mut timeline_collector = StatsTimelineEventCollector::new();
-        let mut replay_data_collector = ReplayDataCollector::new();
-        let mut collectors: Vec<&mut dyn Collector> =
-            vec![&mut timeline_collector, &mut replay_data_collector];
-        processor
-            .process_all(&mut collectors)
-            .map_err(|error| anyhow!("failed to process replay collectors: {error:?}"))?;
-        let timeline = timeline_collector
-            .into_replay_stats_timeline_scaffold()
-            .map_err(|error| anyhow!("failed to assemble replay event timeline: {error:?}"))?;
-        let replay_data = replay_data_collector
-            .into_replay_data(processor)
-            .map_err(|error| anyhow!("failed to assemble replay frame data: {error:?}"))?;
-        let serialized = serde_json::to_value(replay_data)
-            .context("failed to serialize replay frame data for mistake detection")?;
-        let raw = serde_json::from_value(serialized)
-            .context("failed to adapt replay frame data for mistake detection")?;
-        (timeline, Some(raw))
-    } else {
-        let timeline = StatsTimelineEventCollector::new()
-            .get_replay_stats_timeline_scaffold(&replay)
-            .map_err(|error| anyhow!("failed to collect replay event timeline: {error:?}"))?;
-        (timeline, None)
+        // The canonical processing path needs both the compact stats timeline
+        // and the full ReplayData frame view used by mistake detection. Run
+        // both collectors through one ReplayProcessor pass so eager mistakes do
+        // not parse or walk the replay a second time. Narrow profile-timing
+        // backfills pass `None` and retain the cheaper stats-only path.
+        if mistake_file_sha256.is_some() {
+            let mut processor = ReplayProcessor::new(&replay)
+                .map_err(|error| anyhow!("failed to initialize replay processor: {error:?}"))?;
+            let mut timeline_collector = StatsTimelineEventCollector::new();
+            let mut replay_data_collector = ReplayDataCollector::new();
+            let mut collectors: Vec<&mut dyn Collector> =
+                vec![&mut timeline_collector, &mut replay_data_collector];
+            processor
+                .process_all(&mut collectors)
+                .map_err(|error| anyhow!("failed to process replay collectors: {error:?}"))?;
+            let timeline = timeline_collector
+                .into_replay_stats_timeline_scaffold()
+                .map_err(|error| anyhow!("failed to assemble replay event timeline: {error:?}"))?;
+            let replay_data = replay_data_collector
+                .into_replay_data(processor)
+                .map_err(|error| anyhow!("failed to assemble replay frame data: {error:?}"))?;
+            (timeline, Some(replay_data))
+        } else {
+            let timeline = StatsTimelineEventCollector::new()
+                .get_replay_stats_timeline_scaffold(&replay)
+                .map_err(|error| anyhow!("failed to collect replay event timeline: {error:?}"))?;
+            (timeline, None)
+        }
     };
-    let metadata = replay_search_metadata(&timeline);
-    let timeline_events_value = serde_json::to_value(&timeline.events)
-        .context("failed to serialize replay timeline events")?;
+
+    // Run mistake detection first and drop `ReplayData` immediately so its
+    // per-frame rigid-body vectors do not overlap in memory with the serialized
+    // timeline JSON and indexed events.
+    let eager_mistakes = match (mistake_file_sha256, replay_data) {
+        (Some(file_sha256), Some(replay_data)) => {
+            let result = build_eager_mistake_events(&replay_data, file_sha256)?;
+            drop(replay_data);
+            Some(result)
+        }
+        _ => None,
+    };
+
+    let (metadata, boost_tracks, timeline_events_value, mut indexed_events, replay_meta) = {
+        let metadata = replay_search_metadata(&timeline);
+        let boost_tracks = collect_boost_accumulation_tracks(&timeline);
+        let timeline_events_value = serde_json::to_value(&timeline.events)
+            .context("failed to serialize replay timeline events")?;
+        let indexed_events =
+            build_indexed_events_with_serialized_events(&timeline, &timeline_events_value)?;
+        (
+            metadata,
+            boost_tracks,
+            timeline_events_value,
+            indexed_events,
+            timeline.replay_meta,
+        )
+    };
+
     let mut event_stream = serde_json::json!({
         "schema_version": EVENT_STREAM_SCHEMA_VERSION,
         "source": {
@@ -2703,16 +2863,13 @@ fn collect_replay_analysis(
             "subtr_actor_git_sha": option_env!("SUBTR_ACTOR_GIT_SHA"),
             "rocket_sense_git_sha": option_env!("GIT_SHA")
         },
-        "replay_meta": timeline.replay_meta.clone(),
+        "replay_meta": replay_meta,
         "timeline_events": timeline_events_value
     });
-    let mut indexed_events = build_indexed_events(&timeline)?;
-    if let (Some(file_sha256), Some(raw)) = (mistake_file_sha256, raw_replay_data.as_ref()) {
-        let (mistake_events, mistake_stream) = build_eager_mistake_events(raw, file_sha256)?;
+    if let Some((mistake_events, mistake_stream)) = eager_mistakes {
         indexed_events.extend(mistake_events);
         event_stream["mistakes"] = mistake_stream;
     }
-    let boost_tracks = collect_boost_accumulation_tracks(&timeline);
 
     Ok(ReplayAnalysisOutput {
         event_stream,
@@ -2741,11 +2898,11 @@ fn eager_mistake_models() -> Result<&'static ModelSet> {
 }
 
 fn build_eager_mistake_events(
-    raw: &RawReplayData,
+    replay_data: &ReplayData,
     file_sha256: &str,
 ) -> Result<(Vec<IndexedEvent>, Value)> {
-    let view = replay_view_from_raw(raw);
-    let track_keys = player_track_keys(raw);
+    let view = replay_view_from_replay_data(replay_data);
+    let track_keys = player_track_keys_from_replay_data(replay_data);
     let profile = DetectorProfile::resolve(None);
     let models = eager_mistake_models()?;
     let mut indexed_events = Vec::new();
@@ -2765,9 +2922,9 @@ fn build_eager_mistake_events(
         let mut serialized_markers = Vec::with_capacity(markers.len());
 
         for marker in markers {
-            let start_frame = mistake_frame_index(raw, marker.t_start);
-            let end_frame = mistake_frame_index(raw, marker.t_end);
-            let event_frame = mistake_frame_index(raw, marker.time);
+            let start_frame = frame_index_for_rebased_time(replay_data, marker.t_start);
+            let end_frame = frame_index_for_rebased_time(replay_data, marker.t_end);
+            let event_frame = frame_index_for_rebased_time(replay_data, marker.time);
             let (indexed_start_frame, indexed_end_frame) =
                 indexed_mistake_frame_span(start_frame, end_frame, event_frame);
             let (indexed_start_time, indexed_end_time) =
@@ -2853,16 +3010,6 @@ fn build_eager_mistake_events(
     ))
 }
 
-fn mistake_frame_index(raw: &RawReplayData, replay_time: f64) -> Option<i32> {
-    let frames = &raw.frame_data.metadata_frames;
-    let time_offset = frames.first()?.time;
-    let absolute_time = time_offset + replay_time;
-    frames
-        .partition_point(|frame| frame.time <= absolute_time)
-        .checked_sub(1)
-        .and_then(|index| i32::try_from(index).ok())
-}
-
 /// Relational play-event spans must contain their anchor. Some detectors keep
 /// a narrower evidence window whose start is slightly after the marker time
 /// (notably `bad_kickoff`). Preserve those detector-native values in the
@@ -2946,13 +3093,13 @@ fn replay_analysis_output_from_scaffold_json(
 ) -> Result<ReplayAnalysisOutput> {
     let empty_events = serde_json::json!({ "events": [] });
     let events_value = scaffold.get("events").cloned().unwrap_or(empty_events);
+    let mut indexed_events = build_indexed_events_from_scaffold_json(scaffold, &events_value)?;
     let mut event_stream = serde_json::json!({
         "schema_version": EVENT_STREAM_SCHEMA_VERSION,
         "source": source_block,
         "replay_meta": scaffold.get("replay_meta").cloned().unwrap_or(Value::Null),
-        "timeline_events": events_value.clone(),
+        "timeline_events": events_value,
     });
-    let mut indexed_events = build_indexed_events_from_scaffold_json(scaffold, &events_value)?;
     if let Some(file_sha256) = mistake_file_sha256 {
         let mistakes = scaffold
             .get("mistakes")
@@ -4696,7 +4843,7 @@ async fn insert_analysis_run_client(
 }
 
 async fn insert_replay_object(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     replay_id: Uuid,
     kind: &str,
     stored: &rocket_sense_storage::StoredObject,
@@ -4727,7 +4874,7 @@ async fn insert_replay_object(
     .bind(&stored.sha256)
     .bind(stored.storage_encoding.as_str())
     .bind(stored.storage_byte_size as i64)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to insert replay object")?;
 
@@ -4735,7 +4882,7 @@ async fn insert_replay_object(
 }
 
 async fn insert_boost_accumulation_tracks(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
     tracks: &Value,
@@ -4753,7 +4900,7 @@ async fn insert_boost_accumulation_tracks(
     .bind(analysis_run_id)
     .bind(replay_id)
     .bind(tracks)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to insert boost accumulation tracks")?;
 
@@ -4761,7 +4908,7 @@ async fn insert_boost_accumulation_tracks(
 }
 
 async fn update_analysis_run_event_stream(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     event_stream_object_key: &str,
     event_stream_sha256: &str,
@@ -4787,7 +4934,7 @@ async fn update_analysis_run_event_stream(
     .bind(event_stream_byte_size as i64)
     .bind(event_stream_storage_encoding.as_str())
     .bind(event_stream_storage_byte_size as i64)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to update analysis run event stream metadata")?;
 
@@ -4837,21 +4984,20 @@ async fn ensure_event_types(
 }
 
 async fn insert_play_events(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
     events: &[IndexedEvent],
     event_type_ids: &HashMap<String, i32>,
     replay_players: &HashMap<String, Uuid>,
 ) -> Result<usize> {
-    insert_play_events_with_options(
-        pool,
+    insert_play_events_batched(
+        conn,
         analysis_run_id,
         replay_id,
         events,
         event_type_ids,
         replay_players,
-        PlayEventInsertOptions::FULL,
     )
     .await
 }
@@ -4866,8 +5012,12 @@ async fn insert_play_events_with_options(
     options: PlayEventInsertOptions,
 ) -> Result<usize> {
     if options == PlayEventInsertOptions::FULL {
+        let mut conn = pool
+            .acquire()
+            .await
+            .context("failed to acquire database connection for batched play event insert")?;
         return insert_play_events_batched(
-            pool,
+            &mut conn,
             analysis_run_id,
             replay_id,
             events,
@@ -4890,7 +5040,7 @@ async fn insert_play_events_with_options(
 }
 
 async fn insert_play_events_batched(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
     events: &[IndexedEvent],
@@ -4903,7 +5053,7 @@ async fn insert_play_events_batched(
     }
 
     let inserted_event_ids =
-        insert_play_event_rows(pool, analysis_run_id, replay_id, &prepared_events)
+        insert_play_event_rows(&mut *conn, analysis_run_id, replay_id, &prepared_events)
             .await
             .context("failed to insert play event rows")?;
     let inserted_events = prepared_events
@@ -4912,10 +5062,10 @@ async fn insert_play_events_batched(
         .filter(|prepared| inserted_event_ids.contains(&prepared.id))
         .collect::<Vec<_>>();
 
-    insert_play_event_payload_rows(pool, &inserted_events).await?;
-    insert_play_event_attribute_rows(pool, &inserted_events).await?;
-    insert_play_event_detail_rows(pool, replay_id, &inserted_events, replay_players).await?;
-    insert_play_event_subject_rows(pool, &inserted_events, replay_players).await?;
+    insert_play_event_payload_rows(&mut *conn, &inserted_events).await?;
+    insert_play_event_attribute_rows(&mut *conn, &inserted_events).await?;
+    insert_play_event_detail_rows(&mut *conn, replay_id, &inserted_events, replay_players).await?;
+    insert_play_event_subject_rows(&mut *conn, &inserted_events, replay_players).await?;
 
     Ok(inserted_events.len())
 }
@@ -4947,7 +5097,7 @@ fn should_persist_play_event(event: &IndexedEvent) -> bool {
 }
 
 async fn insert_play_event_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     analysis_run_id: Uuid,
     replay_id: Uuid,
     events: &[PreparedIndexedEvent<'_>],
@@ -5014,7 +5164,7 @@ async fn insert_play_event_rows(
         query.push(" ON CONFLICT DO NOTHING RETURNING id");
         for row in query
             .build()
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await
             .context("failed to batch insert play events")?
         {
@@ -5026,7 +5176,7 @@ async fn insert_play_event_rows(
 }
 
 async fn insert_play_event_payload_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     events: &[PreparedIndexedEvent<'_>],
 ) -> Result<()> {
     for chunk in events.chunks(PLAY_EVENT_JSON_INSERT_CHUNK_SIZE) {
@@ -5045,7 +5195,7 @@ async fn insert_play_event_payload_rows(
         query.push(" ON CONFLICT DO NOTHING");
         query
             .build()
-            .execute(pool)
+            .execute(&mut *conn)
             .await
             .context("failed to batch insert play event payloads")?;
     }
@@ -5054,7 +5204,7 @@ async fn insert_play_event_payload_rows(
 }
 
 async fn insert_play_event_attribute_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     events: &[PreparedIndexedEvent<'_>],
 ) -> Result<()> {
     let attribute_events = events
@@ -5078,7 +5228,7 @@ async fn insert_play_event_attribute_rows(
         query.push(" ON CONFLICT DO NOTHING");
         query
             .build()
-            .execute(pool)
+            .execute(&mut *conn)
             .await
             .context("failed to batch insert play event attributes")?;
     }
@@ -5103,7 +5253,7 @@ fn should_insert_play_event_attributes(event: &IndexedEvent) -> bool {
 }
 
 async fn insert_play_event_subject_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     events: &[PreparedIndexedEvent<'_>],
     replay_players: &HashMap<String, Uuid>,
 ) -> Result<()> {
@@ -5116,20 +5266,20 @@ async fn insert_play_event_subject_rows(
                 resolve_replay_player_id(subject, replay_players),
             ));
             if rows.len() >= PLAY_EVENT_SUBJECT_INSERT_CHUNK_SIZE {
-                insert_play_event_subject_row_chunk(pool, &rows).await?;
+                insert_play_event_subject_row_chunk(&mut *conn, &rows).await?;
                 rows.clear();
             }
         }
     }
     if !rows.is_empty() {
-        insert_play_event_subject_row_chunk(pool, &rows).await?;
+        insert_play_event_subject_row_chunk(&mut *conn, &rows).await?;
     }
 
     Ok(())
 }
 
 async fn insert_play_event_subject_row_chunk(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     rows: &[(Uuid, &EventSubject, Option<Uuid>)],
 ) -> Result<()> {
     if rows.is_empty() {
@@ -5157,7 +5307,7 @@ async fn insert_play_event_subject_row_chunk(
     query.push(" ON CONFLICT DO NOTHING");
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to batch insert play event subjects")?;
 
@@ -5394,7 +5544,7 @@ struct KickoffPlayerDetailRow {
 }
 
 async fn insert_play_event_detail_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     replay_id: Uuid,
     events: &[PreparedIndexedEvent<'_>],
     replay_players: &HashMap<String, Uuid>,
@@ -5412,28 +5562,28 @@ async fn insert_play_event_detail_rows(
             "timeline" => {
                 timeline_rows.push(timeline_detail_row(prepared.id, prepared.event)?);
                 if timeline_rows.len() >= PLAY_EVENT_DETAIL_INSERT_CHUNK_SIZE {
-                    insert_timeline_detail_rows(pool, &timeline_rows).await?;
+                    insert_timeline_detail_rows(&mut *conn, &timeline_rows).await?;
                     timeline_rows.clear();
                 }
             }
             "mechanics" => {
                 mechanic_rows.push(mechanic_detail_row(prepared.id, prepared.event)?);
                 if mechanic_rows.len() >= PLAY_EVENT_DETAIL_INSERT_CHUNK_SIZE {
-                    insert_mechanic_detail_rows(pool, &mechanic_rows).await?;
+                    insert_mechanic_detail_rows(&mut *conn, &mechanic_rows).await?;
                     mechanic_rows.clear();
                 }
             }
             "goal_tags" => {
                 goal_tag_rows.push(goal_tag_detail_row(prepared.id, prepared.event)?);
                 if goal_tag_rows.len() >= PLAY_EVENT_DETAIL_INSERT_CHUNK_SIZE {
-                    insert_goal_tag_detail_rows(pool, &goal_tag_rows).await?;
+                    insert_goal_tag_detail_rows(&mut *conn, &goal_tag_rows).await?;
                     goal_tag_rows.clear();
                 }
             }
             "touch" => {
                 touch_rows.push(touch_detail_row(prepared.id, prepared.event)?);
                 if touch_rows.len() >= PLAY_EVENT_DETAIL_INSERT_CHUNK_SIZE {
-                    insert_touch_detail_rows(pool, &touch_rows).await?;
+                    insert_touch_detail_rows(&mut *conn, &touch_rows).await?;
                     touch_rows.clear();
                 }
             }
@@ -5445,7 +5595,8 @@ async fn insert_play_event_detail_rows(
                     replay_players,
                 )?);
                 if player_possession_rows.len() >= PLAY_EVENT_DETAIL_INSERT_CHUNK_SIZE {
-                    insert_player_possession_detail_rows(pool, &player_possession_rows).await?;
+                    insert_player_possession_detail_rows(&mut *conn, &player_possession_rows)
+                        .await?;
                     player_possession_rows.clear();
                 }
             }
@@ -5458,11 +5609,11 @@ async fn insert_play_event_detail_rows(
                     replay_players,
                 )?);
                 if kickoff_rows.len() >= PLAY_EVENT_DETAIL_INSERT_CHUNK_SIZE {
-                    insert_kickoff_detail_rows(pool, &kickoff_rows).await?;
+                    insert_kickoff_detail_rows(&mut *conn, &kickoff_rows).await?;
                     kickoff_rows.clear();
                 }
                 if kickoff_player_rows.len() >= PLAY_EVENT_DETAIL_INSERT_CHUNK_SIZE {
-                    insert_kickoff_player_detail_rows(pool, &kickoff_player_rows).await?;
+                    insert_kickoff_player_detail_rows(&mut *conn, &kickoff_player_rows).await?;
                     kickoff_player_rows.clear();
                 }
             }
@@ -5470,13 +5621,13 @@ async fn insert_play_event_detail_rows(
         }
     }
 
-    insert_timeline_detail_rows(pool, &timeline_rows).await?;
-    insert_mechanic_detail_rows(pool, &mechanic_rows).await?;
-    insert_goal_tag_detail_rows(pool, &goal_tag_rows).await?;
-    insert_touch_detail_rows(pool, &touch_rows).await?;
-    insert_kickoff_detail_rows(pool, &kickoff_rows).await?;
-    insert_kickoff_player_detail_rows(pool, &kickoff_player_rows).await?;
-    insert_player_possession_detail_rows(pool, &player_possession_rows).await?;
+    insert_timeline_detail_rows(&mut *conn, &timeline_rows).await?;
+    insert_mechanic_detail_rows(&mut *conn, &mechanic_rows).await?;
+    insert_goal_tag_detail_rows(&mut *conn, &goal_tag_rows).await?;
+    insert_touch_detail_rows(&mut *conn, &touch_rows).await?;
+    insert_kickoff_detail_rows(&mut *conn, &kickoff_rows).await?;
+    insert_kickoff_player_detail_rows(&mut *conn, &kickoff_player_rows).await?;
+    insert_player_possession_detail_rows(&mut *conn, &player_possession_rows).await?;
 
     Ok(())
 }
@@ -5770,7 +5921,10 @@ fn kickoff_player_detail_row_from_payload(
     }))
 }
 
-async fn insert_timeline_detail_rows(pool: &PgPool, rows: &[TimelineDetailRow]) -> Result<()> {
+async fn insert_timeline_detail_rows(
+    conn: &mut PgConnection,
+    rows: &[TimelineDetailRow],
+) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -5794,14 +5948,17 @@ async fn insert_timeline_detail_rows(pool: &PgPool, rows: &[TimelineDetailRow]) 
     query.push(" ON CONFLICT DO NOTHING");
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to batch insert timeline event details")?;
 
     Ok(())
 }
 
-async fn insert_mechanic_detail_rows(pool: &PgPool, rows: &[MechanicDetailRow]) -> Result<()> {
+async fn insert_mechanic_detail_rows(
+    conn: &mut PgConnection,
+    rows: &[MechanicDetailRow],
+) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -5823,14 +5980,17 @@ async fn insert_mechanic_detail_rows(pool: &PgPool, rows: &[MechanicDetailRow]) 
     query.push(" ON CONFLICT DO NOTHING");
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to batch insert mechanic event details")?;
 
     Ok(())
 }
 
-async fn insert_goal_tag_detail_rows(pool: &PgPool, rows: &[GoalTagDetailRow]) -> Result<()> {
+async fn insert_goal_tag_detail_rows(
+    conn: &mut PgConnection,
+    rows: &[GoalTagDetailRow],
+) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -5862,14 +6022,14 @@ async fn insert_goal_tag_detail_rows(pool: &PgPool, rows: &[GoalTagDetailRow]) -
     query.push(" ON CONFLICT DO NOTHING");
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to batch insert goal tag event details")?;
 
     Ok(())
 }
 
-async fn insert_touch_detail_rows(pool: &PgPool, rows: &[TouchDetailRow]) -> Result<()> {
+async fn insert_touch_detail_rows(conn: &mut PgConnection, rows: &[TouchDetailRow]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -5911,7 +6071,7 @@ async fn insert_touch_detail_rows(pool: &PgPool, rows: &[TouchDetailRow]) -> Res
     query.push(" ON CONFLICT DO NOTHING");
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to batch insert touch event details")?;
 
@@ -5919,7 +6079,7 @@ async fn insert_touch_detail_rows(pool: &PgPool, rows: &[TouchDetailRow]) -> Res
 }
 
 async fn insert_player_possession_detail_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     rows: &[PlayerPossessionDetailRow],
 ) -> Result<()> {
     if rows.is_empty() {
@@ -5975,14 +6135,17 @@ async fn insert_player_possession_detail_rows(
     query.push(" ON CONFLICT DO NOTHING");
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to batch insert player possession event details")?;
 
     Ok(())
 }
 
-async fn insert_kickoff_detail_rows(pool: &PgPool, rows: &[KickoffDetailRow]) -> Result<()> {
+async fn insert_kickoff_detail_rows(
+    conn: &mut PgConnection,
+    rows: &[KickoffDetailRow],
+) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -6054,7 +6217,7 @@ async fn insert_kickoff_detail_rows(pool: &PgPool, rows: &[KickoffDetailRow]) ->
     query.push(" ON CONFLICT DO NOTHING");
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to batch insert kickoff event details")?;
 
@@ -6062,7 +6225,7 @@ async fn insert_kickoff_detail_rows(pool: &PgPool, rows: &[KickoffDetailRow]) ->
 }
 
 async fn insert_kickoff_player_detail_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     rows: &[KickoffPlayerDetailRow],
 ) -> Result<()> {
     if rows.is_empty() {
@@ -6116,7 +6279,7 @@ async fn insert_kickoff_player_detail_rows(
     query.push(" ON CONFLICT DO NOTHING");
     query
         .build()
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .context("failed to batch insert kickoff player event details")?;
 
@@ -6179,7 +6342,11 @@ async fn insert_play_event_details(
         "touch" => insert_touch_event_details(pool, event_id, event).await,
         "player_possession" => {
             let row = player_possession_detail_row(event_id, replay_id, event, replay_players)?;
-            insert_player_possession_detail_rows(pool, std::slice::from_ref(&row)).await
+            let mut conn = pool
+                .acquire()
+                .await
+                .context("failed to acquire database connection for possession details")?;
+            insert_player_possession_detail_rows(&mut conn, std::slice::from_ref(&row)).await
         }
         "kickoff" => {
             insert_kickoff_event_details(pool, event_id, replay_id, event, replay_players).await
@@ -6335,9 +6502,17 @@ async fn insert_kickoff_event_details(
     event: &IndexedEvent,
     replay_players: &HashMap<String, Uuid>,
 ) -> Result<()> {
-    insert_kickoff_detail_rows(pool, &[kickoff_detail_row(event_id, replay_id, event)?]).await?;
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("failed to acquire database connection for kickoff details")?;
+    insert_kickoff_detail_rows(
+        &mut conn,
+        &[kickoff_detail_row(event_id, replay_id, event)?],
+    )
+    .await?;
     insert_kickoff_player_detail_rows(
-        pool,
+        &mut conn,
         &kickoff_player_detail_rows(event_id, replay_id, event, replay_players)?,
     )
     .await?;
@@ -6352,11 +6527,19 @@ async fn insert_kickoff_event_details(
 /// sorted by start time, so each stream stays time-ordered — assigning a
 /// per-stream `source_index` and indexing each envelope from its `meta` plus the
 /// inner typed payload (`payload.payload`).
+#[cfg(test)]
 fn build_indexed_events(timeline: &ReplayStatsTimelineScaffold) -> Result<Vec<IndexedEvent>> {
     let serialized =
         serde_json::to_value(&timeline.events).context("failed to serialize timeline events")?;
-    let mut events = build_indexed_events_from_events(&serialized)?;
-    append_positioning_distance_events(timeline, &serialized, &mut events)?;
+    build_indexed_events_with_serialized_events(timeline, &serialized)
+}
+
+fn build_indexed_events_with_serialized_events(
+    timeline: &ReplayStatsTimelineScaffold,
+    serialized: &Value,
+) -> Result<Vec<IndexedEvent>> {
+    let mut events = build_indexed_events_from_events(serialized)?;
+    append_positioning_distance_events(timeline, serialized, &mut events)?;
     Ok(events)
 }
 
@@ -7322,7 +7505,7 @@ type MechanicTimingColumns = (
     Option<f64>,
 );
 
-async fn mark_analysis_run_succeeded(pool: &PgPool, analysis_run_id: Uuid) -> Result<()> {
+async fn mark_analysis_run_succeeded(conn: &mut PgConnection, analysis_run_id: Uuid) -> Result<()> {
     sqlx::query(
         r#"
         UPDATE analysis_runs
@@ -7333,7 +7516,7 @@ async fn mark_analysis_run_succeeded(pool: &PgPool, analysis_run_id: Uuid) -> Re
         "#,
     )
     .bind(analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to mark analysis run succeeded")?;
 
@@ -7365,7 +7548,7 @@ async fn mark_analysis_run_failed(
 }
 
 async fn mark_replay_parse_succeeded(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     replay_id: Uuid,
     analysis_run_id: Uuid,
 ) -> Result<()> {
@@ -7392,7 +7575,7 @@ async fn mark_replay_parse_succeeded(
     )
     .bind(replay_id)
     .bind(analysis_run_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to mark replay parse succeeded")?;
 
