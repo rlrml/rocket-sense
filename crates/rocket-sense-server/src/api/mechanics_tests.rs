@@ -915,3 +915,122 @@ fn missed_event_snapshot_records_source_subject_and_frames() {
     assert_eq!(snapshot["times"]["event"].as_f64(), Some(52.89));
     assert!(snapshot["context"].is_object());
 }
+
+#[test]
+fn mechanic_timeline_kinds_cover_all_existing_and_registered_mechanics() {
+    for expected in [
+        "air_dribble",
+        "ball_carry",
+        "ceiling_shot",
+        "double_tap",
+        "flick",
+        "flip_reset",
+        "half_flip",
+        "half_volley",
+        "musty_flick",
+        "one_timer",
+        "pass",
+        "pinch",
+        "speed_flip",
+        "wall_aerial",
+        "wall_aerial_shot",
+        "wavedash",
+    ] {
+        assert_eq!(
+            mechanic_timeline_kind(expected).as_deref(),
+            Some(expected),
+            "expected `{expected}` to be a mechanic timeline kind"
+        );
+    }
+
+    for definition in subtr_actor::all_event_definitions() {
+        if !definition.hidden_from_review
+            && definition.category == subtr_actor::EventCategory::Mechanic
+        {
+            assert_eq!(
+                mechanic_timeline_kind(definition.id).as_deref(),
+                Some(definition.id),
+                "registered mechanic `{}` should map to a mechanic timeline kind",
+                definition.id
+            );
+        } else if definition.id != "pass" {
+            assert_eq!(
+                mechanic_timeline_kind(definition.id),
+                None,
+                "non-mechanic definition `{}` ({:?}) should not leak into mechanic timeline kinds",
+                definition.id,
+                definition.category
+            );
+        }
+    }
+
+    for rejected in [
+        "touch",
+        "goal",
+        "whiff",
+        "beaten_to_ball",
+        "boost_pickup",
+        "rotation_role",
+        "ball_depth",
+        "goal_context",
+        "goal_tag_air_dribble_goal",
+        "unknown_event",
+    ] {
+        assert_eq!(
+            mechanic_timeline_kind(rejected),
+            None,
+            "`{rejected}` should not be treated as a mechanic timeline kind"
+        );
+    }
+}
+
+#[test]
+fn replay_set_filters_are_reused_for_mechanic_event_queries() {
+    let group_id = Uuid::parse_str("019e5336-650b-770a-bd81-7d09c6e4afe9").unwrap();
+    let query = MechanicEventsQuery::from_raw_query(Some(
+        "q=RLCS&game-type=ranked&game-type=all&team-size=2v2&team-size=3&team-size=all&playlist=ranked-doubles&game-mode=private&map=stadium_p&pro=true&group=019e5336-650b-770a-bd81-7d09c6e4afe9&created-after=2026-06-01T00%3A00%3A00Z&replay-date-before=2026-06-02T00%3A00%3A00Z",
+    ))
+    .unwrap();
+    let filters = MechanicEventFilters::from_query(query).unwrap();
+
+    assert_eq!(filters.replay_set.game_types, ["ranked"]);
+    assert_eq!(filters.replay_set.team_sizes, [2, 3]);
+    assert_eq!(filters.replay_set.playlists, ["private", "ranked-doubles"]);
+    assert_eq!(filters.replay_set.maps, ["stadium_p"]);
+    assert_eq!(filters.replay_set.pro, Some(true));
+    assert_eq!(filters.replay_set.group_id, Some(group_id));
+    assert!(filters.replay_set.include_incomplete_games);
+
+    let builder = find_mechanic_events_query(&filters, MechanicEventVisibility::Public);
+    let sql = builder.sql();
+
+    assert!(sql.contains("replay.replay_game_type = ANY("));
+    assert!(sql.contains("stats_mode_team_counts"));
+    assert!(sql.contains("WITH RECURSIVE group_subtree"));
+    assert!(sql.contains("replay.has_pro_player"));
+    assert!(sql.contains("replay.map_code = ANY("));
+    assert!(sql.contains("replay.playlist = ANY("));
+    assert!(
+        !sql.contains("exclude_from_aggregates"),
+        "event review queries must not drop incomplete games, got: {sql}"
+    );
+}
+
+#[test]
+fn replay_set_filter_validation_errors_propagate_as_bad_request() {
+    let bad_game_type = MechanicEventFilters::from_query(MechanicEventsQuery {
+        game_types: vec!["bogus".to_owned()],
+        ..MechanicEventsQuery::default()
+    })
+    .unwrap_err();
+    assert_eq!(bad_game_type.status, StatusCode::BAD_REQUEST);
+    assert!(bad_game_type.message.contains("game-type"));
+
+    let bad_team_size = MechanicEventFilters::from_query(MechanicEventsQuery {
+        team_sizes: vec!["9v9".to_owned()],
+        ..MechanicEventsQuery::default()
+    })
+    .unwrap_err();
+    assert_eq!(bad_team_size.status, StatusCode::BAD_REQUEST);
+    assert!(bad_team_size.message.contains("team-size"));
+}
