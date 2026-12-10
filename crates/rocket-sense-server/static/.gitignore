@@ -1,0 +1,7 @@
+# The subtr-actor viewer/stats/review assets under subtr-actor/ are generated
+# from the vendored subtr-actor submodule (scripts/ensure-subtr-vendor populates
+# them locally; the Nix container image serves them from the submodule flake's
+# js-stats-player-pages output). Their built output is NOT committed — only the
+# .subtr-actor-rev marker is tracked.
+subtr-actor/*
+!subtr-actor/.subtr-actor-rev
