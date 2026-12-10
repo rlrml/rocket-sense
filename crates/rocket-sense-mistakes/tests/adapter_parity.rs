@@ -156,3 +156,34 @@ fn subtr_adapter_agrees_with_rlagent_parser_on_replay13() {
         "per-kind overlap too low: {total_agree}/{total_rlagent}"
     );
 }
+
+#[cfg(feature = "subtr-actor")]
+#[test]
+fn direct_subtr_actor_feature_matches_raw_json_path_on_replay13() {
+    use rocket_sense_mistakes::subtr_adapter::{
+        frame_index_for_rebased_time, player_track_keys, player_track_keys_from_replay_data,
+        replay_view_from_raw, replay_view_from_replay_data, RawReplayData,
+    };
+
+    let bytes = std::fs::read(fixture_path("replay13.replay")).expect("read .replay fixture");
+    let parsed = boxcars::ParserBuilder::new(&bytes)
+        .must_parse_network_data()
+        .on_error_check_crc()
+        .parse()
+        .expect("boxcars parse");
+    let replay_data = ReplayDataCollector::new()
+        .get_replay_data(&parsed)
+        .expect("collect replay data");
+
+    let json = serde_json::to_value(&replay_data).expect("serialize replay data");
+    let raw: RawReplayData = serde_json::from_value(json).expect("deserialize RawReplayData");
+
+    let direct_view = replay_view_from_replay_data(&replay_data);
+    let raw_view = replay_view_from_raw(&raw);
+    assert_eq!(direct_view, raw_view);
+    assert_eq!(
+        player_track_keys_from_replay_data(&replay_data),
+        player_track_keys(&raw)
+    );
+    assert_eq!(frame_index_for_rebased_time(&replay_data, 0.0), Some(0));
+}

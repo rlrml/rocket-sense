@@ -569,6 +569,321 @@ pub fn replay_view_from_json(value: &Value) -> Result<ReplayView, serde_json::Er
     Ok(replay_view_from_raw(&raw))
 }
 
+// --- Direct subtr-actor::ReplayData adapter ---------------------------------
+//
+// Avoids serializing `ReplayData` into a giant `serde_json::Value` tree and
+// deserializing back into `RawReplayData` on native server builds where
+// `subtr-actor` is already linked. Produces bit-for-bit identical output to
+// `replay_view_from_raw` / `player_track_keys`.
+
+#[cfg(any(feature = "subtr-actor", test))]
+pub fn replay_view_from_replay_data(data: &subtr_actor::ReplayData) -> ReplayView {
+    let mut view = ReplayView::default();
+
+    let metadata = &data.frame_data.metadata_frames;
+    let time_offset = metadata.first().map(|f| f64::from(f.time)).unwrap_or(0.0);
+    let times: Vec<f64> = metadata
+        .iter()
+        .map(|f| f64::from(f.time) - time_offset)
+        .collect();
+    let n_frames = times.len();
+
+    // Goal moments (rebased) drive segment ends and score times.
+    let mut goal_times: Vec<f64> = data
+        .goal_events
+        .iter()
+        .map(|g| f64::from(g.time) - time_offset)
+        .collect();
+    goal_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+    // --- Ball segments: kickoff spawn → goal (or end of frames). -----------
+    {
+        let frames = data.frame_data.ball_data.frames();
+        let mut next_goal = goal_times.iter().copied().peekable();
+        let mut current: Option<BallSegment> = None;
+        let mut awaiting_kickoff = true;
+        for i in 0..n_frames.min(frames.len()) {
+            let t = times[i];
+            while let Some(&g) = next_goal.peek() {
+                if t >= g {
+                    next_goal.next();
+                    if let Some(mut seg) = current.take() {
+                        seg.end = g;
+                        view.balls.push(seg);
+                    }
+                    awaiting_kickoff = true;
+                } else {
+                    break;
+                }
+            }
+            let subtr_actor::BallFrame::Data { rigid_body } = &frames[i] else {
+                continue;
+            };
+            let loc = &rigid_body.location;
+            let (x, y, z) = (f64::from(loc.x), f64::from(loc.y), f64::from(loc.z));
+            if awaiting_kickoff {
+                if !ball_at_kickoff_spot(x, y, z) {
+                    continue;
+                }
+                awaiting_kickoff = false;
+                current = Some(BallSegment {
+                    start: t,
+                    end: t,
+                    times: Vec::new(),
+                    pos: Vec::new(),
+                });
+            }
+            if let Some(seg) = current.as_mut() {
+                if seg.times.last() == Some(&t) {
+                    let n = seg.pos.len();
+                    seg.pos[n - 3] = x;
+                    seg.pos[n - 2] = y;
+                    seg.pos[n - 1] = z;
+                } else {
+                    seg.times.push(t);
+                    seg.pos.extend_from_slice(&[x, y, z]);
+                }
+                seg.end = t;
+            }
+        }
+        if let Some(seg) = current.take() {
+            view.balls.push(seg);
+        }
+    }
+
+    // --- Players -------------------------------------------------------------
+    // Order: team 0 then team 1, in meta order; fall back to frame-stream
+    // order for ids missing from meta.
+    let mut ordered_ids: Vec<(&subtr_actor::PlayerId, String, Team)> = Vec::new();
+    for info in &data.meta.team_zero {
+        ordered_ids.push((&info.remote_id, info.name.clone(), Team::Blue));
+    }
+    for info in &data.meta.team_one {
+        ordered_ids.push((&info.remote_id, info.name.clone(), Team::Orange));
+    }
+    for (player_id, player_data) in &data.frame_data.players {
+        if ordered_ids.iter().any(|(id, _, _)| *id == player_id) {
+            continue;
+        }
+        let mut name = String::new();
+        let mut team = Team::Blue;
+        for frame in player_data.frames() {
+            if let subtr_actor::PlayerFrame::Data {
+                player_name,
+                is_team_0,
+                ..
+            } = frame
+            {
+                if let Some(n) = player_name {
+                    name = n.clone();
+                }
+                if let Some(is0) = is_team_0 {
+                    team = if *is0 { Team::Blue } else { Team::Orange };
+                }
+                break;
+            }
+        }
+        ordered_ids.push((player_id, name, team));
+    }
+
+    let mut view_player_ids: Vec<&subtr_actor::PlayerId> = Vec::with_capacity(ordered_ids.len());
+    for (player_id, name, team) in ordered_ids {
+        let Some((_, player_data)) = data
+            .frame_data
+            .players
+            .iter()
+            .find(|(id, _)| id == player_id)
+        else {
+            continue;
+        };
+        let mut cars: Vec<CarTrack> = Vec::new();
+        let mut current: Option<CarTrack> = None;
+        let mut boost = BoostTrack::default();
+        let mut resolved_team = team;
+        let mut team_seen = false;
+        let frames = player_data.frames();
+        for i in 0..n_frames.min(frames.len()) {
+            let t = times[i];
+            match &frames[i] {
+                subtr_actor::PlayerFrame::Data {
+                    rigid_body,
+                    boost_amount,
+                    is_team_0,
+                    ..
+                } => {
+                    if !team_seen {
+                        if let Some(is0) = is_team_0 {
+                            resolved_team = if *is0 { Team::Blue } else { Team::Orange };
+                            team_seen = true;
+                        }
+                    }
+                    let loc = &rigid_body.location;
+                    let q = &rigid_body.rotation;
+                    let track = current.get_or_insert_with(|| CarTrack {
+                        start: t,
+                        end: t,
+                        times: Vec::new(),
+                        pos: Vec::new(),
+                        quat: Vec::new(),
+                    });
+                    if track.times.last() != Some(&t) {
+                        track.times.push(t);
+                        track.pos.extend_from_slice(&[
+                            f64::from(loc.x),
+                            f64::from(loc.y),
+                            f64::from(loc.z),
+                        ]);
+                        track.quat.extend_from_slice(&[
+                            f64::from(q.x),
+                            f64::from(q.y),
+                            f64::from(q.z),
+                            f64::from(q.w),
+                        ]);
+                    }
+                    track.end = t;
+                    let pct = f64::from(*boost_amount) * 100.0 / 255.0;
+                    if boost.values.last() != Some(&pct) {
+                        boost.times.push(t);
+                        boost.values.push(pct);
+                    }
+                }
+                subtr_actor::PlayerFrame::Empty => {
+                    if let Some(track) = current.take() {
+                        if track.times.len() > 1 {
+                            cars.push(track);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(track) = current.take() {
+            if track.times.len() > 1 {
+                cars.push(track);
+            }
+        }
+        view_player_ids.push(player_id);
+        view.players.push(PlayerView {
+            name,
+            team: resolved_team,
+            cars,
+            demo_times: Vec::new(),
+            boost_amount: boost,
+        });
+    }
+
+    // Demo times from exact demolish events, matched to players by remote id.
+    for demo in &data.demolish_infos {
+        if let Some(idx) = view_player_ids.iter().position(|id| **id == demo.victim) {
+            view.players[idx]
+                .demo_times
+                .push(f64::from(demo.time) - time_offset);
+        }
+    }
+    for player in &mut view.players {
+        player.demo_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    }
+
+    // --- Boost pads -----------------------------------------------------------
+    for pad in &data.boost_pads {
+        let Some(pad_id) = &pad.pad_id else {
+            continue;
+        };
+        let mut event_starts: Vec<f64> = Vec::new();
+        let mut event_ends: Vec<f64> = Vec::new();
+        let mut is_active = true;
+        for event in &data.boost_pad_events {
+            if &event.pad_id != pad_id {
+                continue;
+            }
+            let picked_up = matches!(event.kind, subtr_actor::BoostPadEventKind::PickedUp { .. });
+            let t = f64::from(event.time) - time_offset;
+            if picked_up && is_active {
+                event_starts.push(t);
+                is_active = false;
+            } else if !picked_up && !is_active {
+                event_ends.push(t);
+                is_active = true;
+            }
+        }
+        if event_starts.is_empty() {
+            continue;
+        }
+        view.boost_pads.push(BoostPad {
+            x: f64::from(pad.position.x),
+            y: f64::from(pad.position.y),
+            big: matches!(pad.size, subtr_actor::BoostPadSize::Big),
+            event_starts,
+            event_ends,
+        });
+    }
+
+    // --- Ticks & score times ---------------------------------------------------
+    for tick in &data.replay_tick_marks {
+        let Some(t) = tick.time else { continue };
+        view.ticks.push(Tick {
+            time: f64::from(t) - time_offset,
+            kind: tick.description.clone(),
+        });
+    }
+    for goal in &data.goal_events {
+        let t = f64::from(goal.time) - time_offset;
+        if goal.scoring_team_is_team_0 {
+            view.blue_score_times.push(t);
+        } else {
+            view.orange_score_times.push(t);
+        }
+    }
+
+    view
+}
+
+/// Ordered player identity keys matching [`replay_view_from_replay_data`]'s
+/// player order. Formatted as `platform:id` lowercase, identical to
+/// [`player_track_keys`].
+#[cfg(any(feature = "subtr-actor", test))]
+pub fn player_track_keys_from_replay_data(data: &subtr_actor::ReplayData) -> Vec<String> {
+    let mut ordered: Vec<&subtr_actor::PlayerId> = Vec::new();
+    for info in data.meta.team_zero.iter().chain(data.meta.team_one.iter()) {
+        if data
+            .frame_data
+            .players
+            .iter()
+            .any(|(id, _)| id == &info.remote_id)
+        {
+            ordered.push(&info.remote_id);
+        }
+    }
+    for (id, _) in &data.frame_data.players {
+        if !ordered.contains(&id) {
+            ordered.push(id);
+        }
+    }
+    ordered
+        .into_iter()
+        .map(|id| {
+            serde_json::to_value(id)
+                .map(|value| remote_id_display_key(&value))
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Resolve a rebased replay timestamp (seconds since the first metadata frame)
+/// to the corresponding frame index in `data.frame_data.metadata_frames`.
+#[cfg(any(feature = "subtr-actor", test))]
+pub fn frame_index_for_rebased_time(
+    data: &subtr_actor::ReplayData,
+    replay_time: f64,
+) -> Option<i32> {
+    let frames = &data.frame_data.metadata_frames;
+    let time_offset = f64::from(frames.first()?.time);
+    let absolute_time = time_offset + replay_time;
+    frames
+        .partition_point(|frame| f64::from(frame.time) <= absolute_time)
+        .checked_sub(1)
+        .and_then(|index| i32::try_from(index).ok())
+}
+
 #[cfg(test)]
 #[path = "subtr_adapter_tests.rs"]
 mod tests;

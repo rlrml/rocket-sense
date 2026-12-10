@@ -30,7 +30,7 @@ impl Team {
 
 /// One car lifetime (spawn → despawn). Players get a new track after each
 /// demolition respawn, so sampling between tracks returns `None` (dead).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CarTrack {
     pub start: f64,
     pub end: f64,
@@ -41,14 +41,14 @@ pub struct CarTrack {
     pub quat: Vec<f64>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BoostTrack {
     pub times: Vec<f64>,
     /// Boost percent 0..100.
     pub values: Vec<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlayerView {
     pub name: String,
     pub team: Team,
@@ -58,7 +58,7 @@ pub struct PlayerView {
 }
 
 /// One ball segment: kickoff → goal (or end of game).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BallSegment {
     pub start: f64,
     pub end: f64,
@@ -67,7 +67,7 @@ pub struct BallSegment {
     pub pos: Vec<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoostPad {
     pub x: f64,
     pub y: f64,
@@ -78,13 +78,13 @@ pub struct BoostPad {
     pub event_ends: Vec<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tick {
     pub time: f64,
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReplayView {
     pub players: Vec<PlayerView>,
     pub balls: Vec<BallSegment>,

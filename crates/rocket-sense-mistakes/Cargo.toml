@@ -7,9 +7,14 @@ repository.workspace = true
 edition.workspace = true
 description = "Heuristic mistake detection over subtr-actor replay frame data (port of RLVision's ml/mistakes.py)"
 
+[features]
+default = []
+subtr-actor = ["dep:subtr-actor"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+subtr-actor = { workspace = true, optional = true }
 
 [dev-dependencies]
 flate2 = { workspace = true }
