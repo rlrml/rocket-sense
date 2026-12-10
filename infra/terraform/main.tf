@@ -288,12 +288,28 @@ resource "kubernetes_deployment_v1" "postgres" {
             name       = "postgres-data"
             mount_path = "/var/lib/postgresql/data"
           }
+
+          # Parallel queries allocate dynamic shared memory under /dev/shm; the
+          # 64Mi container default is too small for parallel hash joins at
+          # work_mem=32MB.
+          volume_mount {
+            name       = "postgres-shm"
+            mount_path = "/dev/shm"
+          }
         }
 
         volume {
           name = "postgres-data"
           persistent_volume_claim {
             claim_name = kubernetes_persistent_volume_claim_v1.postgres.metadata[0].name
+          }
+        }
+
+        volume {
+          name = "postgres-shm"
+          empty_dir {
+            medium     = "Memory"
+            size_limit = "1Gi"
           }
         }
       }
