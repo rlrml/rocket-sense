@@ -2,8 +2,9 @@
 
 /**
  * The loaded reranker models (`mistake_models.json`). Parse once, then pass
- * to every [`detect_mistakes`] call — the artifact is several MB of JSON and
- * re-parsing it per focus change would be wasted work.
+ * to every [`detect_mistakes_with_models`] / [`detect_all_players_with_models`]
+ * call — the artifact is several MB of JSON and re-parsing it per focus change
+ * or reprocess job would be wasted work.
  */
 export class MistakeModels {
     __destroy_into_raw() {
@@ -45,6 +46,161 @@ export class MistakeModels {
     }
 }
 if (Symbol.dispose) MistakeModels.prototype[Symbol.dispose] = MistakeModels.prototype.free;
+
+/**
+ * A parsed replay view built once from `@rlrml/subtr-actor`'s
+ * `get_replay_frames_data` output.
+ *
+ * Deserializing `raw_replay_data` across the JS→WASM boundary and constructing
+ * `ReplayView` dominates per-player calls. Holding a `ParsedReplayView` lets a
+ * caller list players, resolve frame indices, and detect mistakes for one or
+ * all players without paying that cost more than once.
+ */
+export class ParsedReplayView {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        ParsedReplayViewFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_parsedreplayview_free(ptr, 0);
+    }
+    /**
+     * Run pure-heuristic mistake detection for every player in the replay,
+     * returning the scaffold `mistakes` block with resolved frame indices.
+     * @param {any} profile_config
+     * @returns {any}
+     */
+    detect_all(profile_config) {
+        const ret = wasm.parsedreplayview_detect_all(this.__wbg_ptr, profile_config);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Run model-gated mistake detection for every player in the replay,
+     * returning the scaffold `mistakes` block with resolved frame indices.
+     * @param {any} profile_config
+     * @param {MistakeModels} models
+     * @returns {any}
+     */
+    detect_all_with_models(profile_config, models) {
+        _assertClass(models, MistakeModels);
+        const ret = wasm.parsedreplayview_detect_all_with_models(this.__wbg_ptr, profile_config, models.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Run pure-heuristic mistake detection for one focus player.
+     * @param {string} focus_player
+     * @param {any} profile_config
+     * @returns {any}
+     */
+    detect_for_player(focus_player, profile_config) {
+        const ptr0 = passStringToWasm0(focus_player, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.parsedreplayview_detect_for_player(this.__wbg_ptr, ptr0, len0, profile_config);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Run model-gated mistake detection for one focus player.
+     * @param {string} focus_player
+     * @param {any} profile_config
+     * @param {MistakeModels} models
+     * @returns {any}
+     */
+    detect_for_player_with_models(focus_player, profile_config, models) {
+        const ptr0 = passStringToWasm0(focus_player, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        _assertClass(models, MistakeModels);
+        const ret = wasm.parsedreplayview_detect_for_player_with_models(this.__wbg_ptr, ptr0, len0, profile_config, models.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Resolve a player-clock timestamp (seconds since the first frame) to the
+     * last metadata frame index at or before that time, matching the server's
+     * `mistake_frame_index`.
+     * @param {number} replay_time
+     * @returns {number | undefined}
+     */
+    frame_index_at_time(replay_time) {
+        const ret = wasm.parsedreplayview_frame_index_at_time(this.__wbg_ptr, replay_time);
+        return ret === Number.MAX_SAFE_INTEGER ? undefined : ret;
+    }
+    /**
+     * List the player identities the detector can focus on, in view order:
+     * `[{ key, name, is_team_zero }]`.
+     * @returns {any}
+     */
+    list_players() {
+        const ret = wasm.parsedreplayview_list_players(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Deserialize `raw_replay_data` and construct the detector `ReplayView`,
+     * player track keys, and frame-time index once.
+     * @param {any} raw_replay_data
+     */
+    constructor(raw_replay_data) {
+        const ret = wasm.parsedreplayview_new(raw_replay_data);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        ParsedReplayViewFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+}
+if (Symbol.dispose) ParsedReplayView.prototype[Symbol.dispose] = ParsedReplayView.prototype.free;
+
+/**
+ * Run pure-heuristic mistake detection for every player in one pass over
+ * `raw_replay_data`, returning `{ detector_version, features_version,
+ * model_count, players: [{ player_key, player_name, team, markers }] }` where
+ * each marker includes `start_frame`, `end_frame`, and `event_frame`.
+ * @param {any} raw_replay_data
+ * @param {any} profile_config
+ * @returns {any}
+ */
+export function detect_all_players(raw_replay_data, profile_config) {
+    const ret = wasm.detect_all_players(raw_replay_data, profile_config);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * [`detect_all_players`], with per-kind model scores gated by each model's
+ * `keep_threshold`. Deserializes `raw_replay_data` and builds `ReplayView`
+ * once for all players.
+ * @param {any} raw_replay_data
+ * @param {any} profile_config
+ * @param {MistakeModels} models
+ * @returns {any}
+ */
+export function detect_all_players_with_models(raw_replay_data, profile_config, models) {
+    _assertClass(models, MistakeModels);
+    const ret = wasm.detect_all_players_with_models(raw_replay_data, profile_config, models.__wbg_ptr);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
 
 /**
  * Run mistake detection over a parsed replay for one focus player.
@@ -390,6 +546,9 @@ function __wbg_get_imports() {
 const MistakeModelsFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_mistakemodels_free(ptr, 1));
+const ParsedReplayViewFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_parsedreplayview_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();
