@@ -1,6 +1,6 @@
-use crate::app::AppState;
+use crate::static_assets::{StaticAssetFile, StaticAssets};
 use axum::{
-    extract::Path,
+    extract::{Path, State},
     http::{
         header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE},
         HeaderMap, Method, StatusCode, Uri,
@@ -10,7 +10,7 @@ use axum::{
     Router,
 };
 
-pub fn router() -> Router<AppState> {
+pub fn router(static_assets: StaticAssets) -> Router {
     Router::new()
         .route("/", get(spa_index))
         .route("/login", get(spa_index))
@@ -32,10 +32,18 @@ pub fn router() -> Router<AppState> {
         .route("/vendor/{*asset_path}", get(vendor_asset))
         .route("/favicon.ico", get(favicon))
         .fallback(spa_fallback)
+        .with_state(static_assets)
 }
 
-async fn spa_index() -> Result<Response, StatusCode> {
-    let asset = web_static_asset("index.html").ok_or(StatusCode::NOT_FOUND)?;
+async fn spa_index(State(static_assets): State<StaticAssets>) -> Result<Response, StatusCode> {
+    serve_spa_index(&static_assets).await
+}
+
+async fn serve_spa_index(static_assets: &StaticAssets) -> Result<Response, StatusCode> {
+    let asset = static_assets
+        .read_web_asset("index.html")
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok((
         [
             (CONTENT_TYPE, asset.content_type),
@@ -47,12 +55,13 @@ async fn spa_index() -> Result<Response, StatusCode> {
 }
 
 async fn spa_fallback(
+    State(static_assets): State<StaticAssets>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     if should_serve_spa_fallback(&method, uri.path(), &headers) {
-        spa_index().await
+        serve_spa_index(&static_assets).await
     } else {
         Err(StatusCode::NOT_FOUND)
     }
@@ -88,8 +97,14 @@ fn is_reserved_non_spa_path(path: &str) -> bool {
     )
 }
 
-async fn spa_asset(Path(asset_path): Path<String>) -> Result<Response, StatusCode> {
-    let asset = web_static_asset(&format!("assets/{asset_path}")).ok_or(StatusCode::NOT_FOUND)?;
+async fn spa_asset(
+    State(static_assets): State<StaticAssets>,
+    Path(asset_path): Path<String>,
+) -> Result<Response, StatusCode> {
+    let asset = static_assets
+        .read_web_subdir_asset("assets", &asset_path)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok((
         [
             (CONTENT_TYPE, asset.content_type),
@@ -104,8 +119,14 @@ async fn spa_asset(Path(asset_path): Path<String>) -> Result<Response, StatusCod
 /// (logo SVG + rasterized favicons referenced by `<link>`s in index.html).
 /// Unlike `/assets/*`, these filenames are unhashed, so they get a short cache
 /// rather than the immutable one-year policy.
-async fn brand_asset(Path(brand_path): Path<String>) -> Result<Response, StatusCode> {
-    let asset = web_static_asset(&format!("brand/{brand_path}")).ok_or(StatusCode::NOT_FOUND)?;
+async fn brand_asset(
+    State(static_assets): State<StaticAssets>,
+    Path(brand_path): Path<String>,
+) -> Result<Response, StatusCode> {
+    let asset = static_assets
+        .read_web_subdir_asset("brand", &brand_path)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok((
         [
             (CONTENT_TYPE, asset.content_type),
@@ -116,8 +137,13 @@ async fn brand_asset(Path(brand_path): Path<String>) -> Result<Response, StatusC
         .into_response())
 }
 
-async fn vendor_asset(Path(asset_path): Path<String>) -> Result<Response, StatusCode> {
-    let asset = player_vendor_static_asset(&asset_path).ok_or(StatusCode::NOT_FOUND)?;
+async fn vendor_asset(
+    State(static_assets): State<StaticAssets>,
+    Path(asset_path): Path<String>,
+) -> Result<Response, StatusCode> {
+    let asset = player_vendor_static_asset(&static_assets, &asset_path)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok((
         [
             (CONTENT_TYPE, asset.content_type),
@@ -128,33 +154,41 @@ async fn vendor_asset(Path(asset_path): Path<String>) -> Result<Response, Status
         .into_response())
 }
 
-fn player_vendor_static_asset(asset_path: &str) -> Option<StaticAsset> {
+async fn player_vendor_static_asset(
+    static_assets: &StaticAssets,
+    asset_path: &str,
+) -> Option<StaticAssetFile> {
     let player_asset_path = asset_path.strip_prefix("@rlrml/player/")?;
     let public_asset_path = player_asset_path
         .strip_prefix("public/")
         .or_else(|| player_asset_path.strip_prefix("dist/"))?;
 
-    web_vendor_player_public_static_asset(public_asset_path)
+    static_assets
+        .read_player_public_asset(public_asset_path)
+        .await
 }
 
-async fn favicon() -> Result<Response, StatusCode> {
-    let Some(asset) = web_static_asset("favicon.ico").or_else(|| web_static_asset("index.html"))
-    else {
-        return Err(StatusCode::NOT_FOUND);
+async fn favicon(State(static_assets): State<StaticAssets>) -> Result<Response, StatusCode> {
+    let asset = match static_assets.read_web_asset("favicon.ico").await {
+        Some(asset) => asset,
+        None => static_assets
+            .read_web_asset("index.html")
+            .await
+            .ok_or(StatusCode::NOT_FOUND)?,
     };
     Ok(([(CONTENT_TYPE, asset.content_type)], asset.bytes).into_response())
 }
 
-struct StaticAsset {
-    content_type: &'static str,
-    bytes: &'static [u8],
-}
-
-include!(concat!(env!("OUT_DIR"), "/web_static_assets.rs"));
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use std::fs;
+    use tower::ServiceExt;
+    use uuid::Uuid;
 
     fn html_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -234,13 +268,15 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn player_vendor_assets_are_embedded_for_public_and_dist_urls() {
+    #[tokio::test]
+    async fn player_vendor_assets_are_embedded_for_public_and_dist_urls() {
+        let static_assets = StaticAssets::for_workspace_tests();
         for path in [
             "@rlrml/player/public/models/ball/scene.gltf",
             "@rlrml/player/dist/models/ball/scene.gltf",
         ] {
-            let asset = player_vendor_static_asset(path)
+            let asset = player_vendor_static_asset(&static_assets, path)
+                .await
                 .unwrap_or_else(|| panic!("missing player vendor asset {path}"));
             assert_eq!(asset.content_type, "model/gltf+json; charset=utf-8");
             assert!(!asset.bytes.is_empty());
@@ -254,17 +290,135 @@ mod tests {
             "@rlrml/player/public/models/stadium/stadium.glb",
             "@rlrml/player/dist/models/stadium/stadium.glb",
         ] {
-            let asset = player_vendor_static_asset(path)
+            let asset = player_vendor_static_asset(&static_assets, path)
+                .await
                 .unwrap_or_else(|| panic!("missing player vendor asset {path}"));
             assert_eq!(asset.content_type, "model/gltf-binary");
             assert!(!asset.bytes.is_empty());
         }
     }
 
-    #[test]
-    fn player_vendor_asset_route_stays_under_player_runtime_assets() {
-        assert!(player_vendor_static_asset("@rlrml/player/package.json").is_none());
-        assert!(player_vendor_static_asset("@rlrml/subtr-actor/package.json").is_none());
-        assert!(player_vendor_static_asset("@rlrml/player/dist/missing.glb").is_none());
+    #[tokio::test]
+    async fn player_vendor_asset_route_stays_under_player_runtime_assets() {
+        let static_assets = StaticAssets::for_workspace_tests();
+        assert!(
+            player_vendor_static_asset(&static_assets, "@rlrml/player/package.json")
+                .await
+                .is_none()
+        );
+        assert!(
+            player_vendor_static_asset(&static_assets, "@rlrml/subtr-actor/package.json")
+                .await
+                .is_none()
+        );
+        assert!(
+            player_vendor_static_asset(&static_assets, "@rlrml/player/dist/missing.glb")
+                .await
+                .is_none()
+        );
+        assert!(
+            player_vendor_static_asset(&static_assets, "@rlrml/player/dist/../package.json")
+                .await
+                .is_none()
+        );
+        assert!(
+            player_vendor_static_asset(&static_assets, "@rlrml/player/public//etc/passwd")
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn spa_router_serves_runtime_files_with_headers_and_rejects_traversal() {
+        let root = std::env::temp_dir().join(format!("rocket-sense-spa-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::create_dir_all(root.join("brand")).unwrap();
+        fs::write(root.join("index.html"), b"<!doctype html><title>RS</title>").unwrap();
+        fs::write(root.join("assets/app-abc123.js"), b"export const ok = 1;").unwrap();
+        fs::write(root.join("brand/logo.svg"), b"<svg/>").unwrap();
+
+        let app = router(StaticAssets::new(
+            root.clone(),
+            root.clone(),
+            StaticAssets::for_workspace_tests()
+                .player_public_dir()
+                .to_path_buf(),
+        ));
+
+        let index = app
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(index.status(), StatusCode::OK);
+        assert_eq!(index.headers()[CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(index.headers()[CACHE_CONTROL], "no-cache");
+
+        let asset = app
+            .clone()
+            .oneshot(
+                Request::get("/assets/app-abc123.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset.status(), StatusCode::OK);
+        assert_eq!(
+            asset.headers()[CONTENT_TYPE],
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            asset.headers()[CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+
+        let brand = app
+            .clone()
+            .oneshot(Request::get("/brand/logo.svg").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(brand.status(), StatusCode::OK);
+        assert_eq!(brand.headers()[CONTENT_TYPE], "image/svg+xml");
+        assert_eq!(brand.headers()[CACHE_CONTROL], "public, max-age=86400");
+
+        let vendor = app
+            .clone()
+            .oneshot(
+                Request::get("/vendor/@rlrml/player/dist/models/ball/scene.gltf")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vendor.status(), StatusCode::OK);
+        assert_eq!(
+            vendor.headers()[CONTENT_TYPE],
+            "model/gltf+json; charset=utf-8"
+        );
+        assert_eq!(
+            vendor.headers()[CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert!(!to_bytes(vendor.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty());
+
+        for bad_path in [
+            "/assets/../index.html",
+            "/brand/../index.html",
+            "/vendor/@rlrml/player/dist/../package.json",
+            "/assets//etc/passwd",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(bad_path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{bad_path}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

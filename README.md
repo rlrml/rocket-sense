@@ -17,8 +17,8 @@ just build
 The development environment is provided by Nix and fenix. The flake tracks
 current `nixos-unstable` and fenix's latest Rust toolchain.
 
-The React/Vite SPA in `web/` is the canonical web app. The Axum server embeds
-`web/dist` for deployed and standalone use, while Vite remains useful for local
+The React/Vite SPA in `web/` is the canonical web app. The Axum server serves
+`web/dist` from disk (`ROCKET_SENSE_WEB_DIST_DIR`) for deployed and standalone use, while Vite remains useful for local
 frontend iteration against the production backend:
 
 ```sh

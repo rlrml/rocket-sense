@@ -91,3 +91,22 @@ fn egress_proxies_parse_bare_and_named_entries() {
     assert_eq!(exits[1].name, "nl-ams");
     assert_eq!(exits[1].proxy.as_deref(), Some("socks5h://127.0.0.1:9002"));
 }
+
+#[test]
+fn env_path_falls_back_to_default_when_unset_or_empty() {
+    assert_eq!(
+        env_path_from_value(None, DEFAULT_WEB_DIST_DIR),
+        PathBuf::from("web/dist")
+    );
+    assert_eq!(
+        env_path_from_value(Some(std::ffi::OsString::new()), DEFAULT_SUBTR_STATIC_DIR),
+        PathBuf::from("crates/rocket-sense-server/static/subtr-actor")
+    );
+    assert_eq!(
+        env_path_from_value(
+            Some(std::ffi::OsString::from("/nix/store/abc-player/public")),
+            DEFAULT_PLAYER_PUBLIC_DIR
+        ),
+        PathBuf::from("/nix/store/abc-player/public")
+    );
+}

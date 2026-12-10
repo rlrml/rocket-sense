@@ -154,8 +154,9 @@ catch those locally without running the whole suite:
 - Clippy runs with `-D warnings` over the whole workspace, so a lint in a test
   or any crate fails CI even though a plain `cargo build` passes. Prefer the
   `just clippy` / `just fmt-check` recipes over bare `cargo` — they use CI's
-  exact flags. The server crate embeds `web/dist` via `build.rs`, so `clippy`
-  (and `check`) build the web bundle first; that's expected.
+  exact flags. The server serves `web/dist` and the subtr-actor/player 3D
+  assets from disk at runtime (`ROCKET_SENSE_{WEB_DIST,SUBTR_STATIC,PLAYER_PUBLIC}_DIR`),
+  so its tests need `just vendor` + `just web-build` first (`just test` does both).
 - `just check` deliberately omits the slow CI jobs (`cargo test --workspace`,
   the release/image build). Run tests targeted at what you changed
   (`cargo test some_test`) or `just test` for the full suite when the change

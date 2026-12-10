@@ -6,13 +6,14 @@ use crate::{
         upsert_replay_preflight_metadata, ReplayReprocessOptions,
     },
     ranks::{ingest_rank_submissions, RankSubmission},
+    static_assets::{ConditionalStaticAsset, StaticAssets},
     telemetry,
 };
 use axum::{
     extract::{Multipart, Path, Query, RawQuery, State},
     http::{
-        header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, IF_NONE_MATCH},
-        HeaderMap, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG},
+        HeaderMap, HeaderValue, StatusCode,
     },
     response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, patch, post},
@@ -131,7 +132,7 @@ pub fn router() -> Router<AppState> {
         )
 }
 
-pub fn public_router() -> Router<AppState> {
+pub fn public_router(static_assets: StaticAssets) -> Router {
     Router::new()
         .route("/subtr-actor", get(subtr_actor_viewer))
         .route("/subtr-actor/", get(subtr_actor_viewer))
@@ -140,8 +141,8 @@ pub fn public_router() -> Router<AppState> {
         .route("/subtr-actor/review", get(subtr_actor_review_redirect))
         .route("/subtr-actor/review/", get(subtr_actor_review))
         // One catch-all serves every bundled asset for all three viewer apps
-        // (root viewer, `stats/`, `review/`) directly from the embedded
-        // `static/subtr-actor` tree, keyed by its tree-relative path
+        // (root viewer, `stats/`, `review/`) directly from the runtime
+        // `subtr_static_dir` tree, keyed by its tree-relative path
         // (`assets/...`, `models/...`, `draco/...`, `skyboxes/...`, and the
         // per-app `stats/...` / `review/...` copies). The static index routes
         // above take priority over this wildcard, so the SPA entry points keep
@@ -153,6 +154,7 @@ pub fn public_router() -> Router<AppState> {
         // `/models/...` and `/draco/...` rather than under `/subtr-actor/`.
         .route("/models/{*asset_path}", get(subtr_actor_root_model_asset))
         .route("/draco/{*asset_path}", get(subtr_actor_root_draco_asset))
+        .with_state(static_assets)
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -2371,24 +2373,37 @@ pub async fn get_replay_group_boost_totals(
 // build gets a new URL and the old response can remain immutable indefinitely.
 const IMMUTABLE_ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 // Models and the other public runtime files keep stable names across builds.
-// Store them locally, but require their build-time content ETag to be checked
+// Store them locally, but require their strong content ETag to be checked
 // before reuse so a deployment can never mix new code with stale models.
 const REVALIDATED_ASSET_CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
 
-async fn subtr_actor_viewer() -> Response {
-    subtr_actor_index_response(SUBTR_ACTOR_VIEWER_INDEX)
+async fn subtr_actor_viewer(
+    State(static_assets): State<StaticAssets>,
+) -> Result<Response, StatusCode> {
+    subtr_actor_index_response(&static_assets, "index.html").await
 }
 
-async fn subtr_actor_stats() -> Response {
-    subtr_actor_index_response(SUBTR_ACTOR_STATS_INDEX)
+async fn subtr_actor_stats(
+    State(static_assets): State<StaticAssets>,
+) -> Result<Response, StatusCode> {
+    subtr_actor_index_response(&static_assets, "stats/index.html").await
 }
 
-async fn subtr_actor_review() -> Response {
-    subtr_actor_index_response(SUBTR_ACTOR_REVIEW_INDEX)
+async fn subtr_actor_review(
+    State(static_assets): State<StaticAssets>,
+) -> Result<Response, StatusCode> {
+    subtr_actor_index_response(&static_assets, "review/index.html").await
 }
 
-fn subtr_actor_index_response(index: &'static str) -> Response {
-    ([(CACHE_CONTROL, "no-cache")], Html(index)).into_response()
+async fn subtr_actor_index_response(
+    static_assets: &StaticAssets,
+    relative_path: &str,
+) -> Result<Response, StatusCode> {
+    let index = static_assets
+        .read_subtr_actor_index(relative_path)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(([(CACHE_CONTROL, "no-cache")], Html(index)).into_response())
 }
 
 async fn subtr_actor_review_redirect(RawQuery(raw_query): RawQuery) -> Redirect {
@@ -2403,56 +2418,95 @@ fn subtr_actor_review_trailing_slash_url(raw_query: Option<&str>) -> String {
 }
 
 /// Serves any bundled viewer asset by its tree-relative path under
-/// `static/subtr-actor` (e.g. `assets/index-X.js`, `models/ball/scene.gltf`,
+/// `subtr_static_dir` (e.g. `assets/index-X.js`, `models/ball/scene.gltf`,
 /// `stats/skyboxes/PlanetaryEarth4k.hdr`).
 async fn subtr_actor_app_asset(
+    State(static_assets): State<StaticAssets>,
     Path(asset_path): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    serve_subtr_actor_asset(&asset_path, &headers)
+    serve_subtr_actor_asset(&static_assets, &asset_path, &headers).await
 }
 
 /// `/models/...` alias for the embedded `EventClipPlayer` (`assetBase: "/"`),
-/// mapping onto the shared `models/` assets in the embedded tree.
+/// mapping onto the shared `models/` assets in `subtr_static_dir`.
 async fn subtr_actor_root_model_asset(
+    State(static_assets): State<StaticAssets>,
     Path(asset_path): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    serve_subtr_actor_asset(&format!("models/{asset_path}"), &headers)
+    serve_subtr_actor_subdir_asset(&static_assets, "models", &asset_path, &headers).await
 }
 
 /// `/draco/...` alias for the embedded `EventClipPlayer` (`assetBase: "/"`).
 async fn subtr_actor_root_draco_asset(
+    State(static_assets): State<StaticAssets>,
     Path(asset_path): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    serve_subtr_actor_asset(&format!("draco/{asset_path}"), &headers)
+    serve_subtr_actor_subdir_asset(&static_assets, "draco", &asset_path, &headers).await
 }
 
-fn serve_subtr_actor_asset(
+async fn serve_subtr_actor_asset(
+    static_assets: &StaticAssets,
     path: &str,
     request_headers: &HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let asset = subtr_actor_asset(path).ok_or(StatusCode::NOT_FOUND)?;
-    let cache_control = subtr_actor_asset_cache_control(path);
+    let asset = static_assets
+        .read_subtr_actor_asset_conditional(path, request_headers)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    build_subtr_actor_asset_response(asset, subtr_actor_asset_cache_control(path))
+}
 
-    if if_none_match_matches(request_headers, asset.etag) {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [(CACHE_CONTROL, cache_control), (ETAG, asset.etag)],
-        )
-            .into_response());
+async fn serve_subtr_actor_subdir_asset(
+    static_assets: &StaticAssets,
+    subdir: &str,
+    asset_path: &str,
+    request_headers: &HeaderMap,
+) -> Result<Response, StatusCode> {
+    let asset = static_assets
+        .read_subtr_actor_subdir_asset_conditional(subdir, asset_path, request_headers)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    build_subtr_actor_asset_response(asset, REVALIDATED_ASSET_CACHE_CONTROL)
+}
+
+fn build_subtr_actor_asset_response(
+    asset: ConditionalStaticAsset,
+    cache_control: &'static str,
+) -> Result<Response, StatusCode> {
+    match asset {
+        ConditionalStaticAsset::NotModified { etag } => {
+            let etag =
+                HeaderValue::from_str(&etag).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok((
+                StatusCode::NOT_MODIFIED,
+                [
+                    (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+                    (ETAG, etag),
+                ],
+            )
+                .into_response())
+        }
+        ConditionalStaticAsset::Found {
+            content_type,
+            etag,
+            bytes,
+        } => {
+            let etag =
+                HeaderValue::from_str(&etag).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok((
+                [
+                    (CONTENT_TYPE, HeaderValue::from_static(content_type)),
+                    (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+                    (ETAG, etag),
+                ],
+                bytes,
+            )
+                .into_response())
+        }
     }
-
-    Ok((
-        [
-            (CONTENT_TYPE, asset.content_type),
-            (CACHE_CONTROL, cache_control),
-            (ETAG, asset.etag),
-        ],
-        asset.bytes,
-    )
-        .into_response())
 }
 
 fn subtr_actor_asset_cache_control(path: &str) -> &'static str {
@@ -2465,18 +2519,6 @@ fn subtr_actor_asset_cache_control(path: &str) -> &'static str {
     } else {
         REVALIDATED_ASSET_CACHE_CONTROL
     }
-}
-
-fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
-    headers
-        .get_all(IF_NONE_MATCH)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .any(|candidate| {
-            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
-        })
 }
 
 #[derive(Debug)]
@@ -2916,14 +2958,6 @@ fn strip_encoding_extension(name: &str, encoding: StorageEncoding) -> &str {
         name
     }
 }
-
-struct StaticAsset {
-    content_type: &'static str,
-    etag: &'static str,
-    bytes: &'static [u8],
-}
-
-include!(concat!(env!("OUT_DIR"), "/subtr_actor_static_assets.rs"));
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -4992,9 +5026,3 @@ fn humanize_playlist(value: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-
-// SUBTR_ACTOR_{VIEWER,STATS,REVIEW}_INDEX — the SPA entry HTML, generated by
-// build.rs from the subtr-actor static tree (ROCKET_SENSE_SUBTR_STATIC flake
-// output in Nix, on-disk static/subtr-actor otherwise) so the source tree need
-// not commit the generated assets.
-include!(concat!(env!("OUT_DIR"), "/subtr_actor_index_html.rs"));

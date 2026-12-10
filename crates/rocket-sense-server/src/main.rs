@@ -12,6 +12,7 @@ mod processing;
 mod rank_benchmark;
 mod ranks;
 mod settings;
+mod static_assets;
 mod telemetry;
 
 use settings::Settings;
