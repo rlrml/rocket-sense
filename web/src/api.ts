@@ -1,3 +1,4 @@
+import { InFlightDeduplicator, LruCache, TtlLruCache } from "./apiCache";
 import type {
   AccessTokenResponse,
   AdminUserResponse,
@@ -57,30 +58,85 @@ import type {
 } from "./types";
 
 const tokenKey = "rocket_sense_access_token";
-const replayCacheKey = "rocket_sense_replay_cache";
-const replayEventsCacheKey = "rocket_sense_replay_events_cache";
 const maxCachedReplays = 300;
-const maxReplayCacheCharacters = 1_500_000;
+const maxCachedReplayEvents = 64;
+const maxCachedMetadataResponses = 32;
+const maxCachedDataResponses = 128;
+const staticMetadataTtlMs = 5 * 60_000;
+const filterOptionsTtlMs = 60_000;
+const statsReadTtlMs = 30_000;
 const eventPageSize = 5000;
 const maxReplayEvents = 50000;
 export const authChangeEvent = "rocket-sense-auth-change";
+
+const replayCache = new LruCache<string, ReplayResponse>(maxCachedReplays);
+const replayEventsCache = new LruCache<string, MechanicEventsResponse>(maxCachedReplayEvents);
+const staticMetadataCache = new TtlLruCache<string, unknown>(maxCachedMetadataResponses);
+const dataReadCache = new TtlLruCache<string, unknown>(maxCachedDataResponses);
+const inFlightGets = new InFlightDeduplicator();
+
+export function invalidateAllApiCaches(): void {
+  replayCache.clear();
+  replayEventsCache.clear();
+  staticMetadataCache.clear();
+  dataReadCache.clear();
+  inFlightGets.invalidate();
+}
+
+function invalidateDataCaches(): void {
+  dataReadCache.clear();
+  inFlightGets.invalidate();
+}
+
+function clearCrossReplayEventsCache(): void {
+  replayEventsCache.deleteWhere((key) => key.startsWith("group:") || key.startsWith("player:"));
+}
+
+function invalidateReplayMutation(replayId: string): void {
+  replayCache.delete(replayId);
+  replayEventsCache.deleteWhere((key) => {
+    if (key.startsWith("group:") || key.startsWith("player:")) {
+      return true;
+    }
+    const scope = key.split("::")[0];
+    return scope.split("@")[0] === replayId;
+  });
+  invalidateDataCaches();
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener(authChangeEvent, invalidateAllApiCaches);
+}
 
 type ApiRequestOptions = RequestInit & {
   includeAccessToken?: boolean;
 };
 
 export function getAccessToken(): string | null {
+  if (typeof localStorage === "undefined") {
+    return null;
+  }
   return localStorage.getItem(tokenKey);
 }
 
 export function setAccessToken(token: string): void {
-  localStorage.setItem(tokenKey, token);
-  window.dispatchEvent(new Event(authChangeEvent));
+  if (typeof localStorage !== "undefined") {
+    localStorage.setItem(tokenKey, token);
+  }
+  invalidateAllApiCaches();
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(authChangeEvent));
+  }
 }
 
 export function clearAccessToken(): void {
-  localStorage.removeItem(tokenKey);
-  window.dispatchEvent(new Event(authChangeEvent));
+  if (typeof localStorage !== "undefined") {
+    localStorage.removeItem(tokenKey);
+  }
+  invalidateAllApiCaches();
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(authChangeEvent));
+  }
 }
 
 export async function logout(): Promise<void> {
@@ -96,7 +152,12 @@ export async function logout(): Promise<void> {
   }
 }
 
-async function request<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+function requestCacheKey(path: string, includeAccessToken: boolean, token: string | null): string {
+  const authScope = includeAccessToken && token ? `auth:${token}` : "anon";
+  return `${authScope}:${path}`;
+}
+
+async function executeRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
   const { includeAccessToken = true, ...fetchOptions } = options;
   const token = getAccessToken();
   const headers = new Headers(fetchOptions.headers);
@@ -114,6 +175,40 @@ async function request<T>(path: string, options: ApiRequestOptions = {}): Promis
     return undefined as T;
   }
   return response.json() as Promise<T>;
+}
+
+function request<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+  const method = (options.method ?? "GET").toUpperCase();
+  const canDedup = method === "GET" && options.cache !== "no-store" && !options.signal;
+  if (!canDedup) {
+    return executeRequest<T>(path, options);
+  }
+  const key = requestCacheKey(path, options.includeAccessToken ?? true, getAccessToken());
+  return inFlightGets.run(key, () => executeRequest<T>(path, options));
+}
+
+function cachedGet<T>(
+  path: string,
+  ttlMs: number,
+  cache: TtlLruCache<string, unknown> = dataReadCache,
+  options: ApiRequestOptions = {},
+): Promise<T> {
+  if (options.cache === "no-store" || options.signal) {
+    return executeRequest<T>(path, options);
+  }
+  const key = requestCacheKey(path, options.includeAccessToken ?? true, getAccessToken());
+  const cached = cache.get(key);
+  if (cached !== undefined) {
+    return Promise.resolve(cached as T);
+  }
+  const generation = inFlightGets.generation;
+  return inFlightGets.run(key, async () => {
+    const value = await executeRequest<T>(path, options);
+    if (inFlightGets.generation === generation) {
+      cache.set(key, value, ttlMs);
+    }
+    return value;
+  });
 }
 
 function apiErrorMessage(body: string): string {
@@ -145,7 +240,10 @@ export function getUserProfile(userId: string): Promise<UserProfileResponse> {
 
 export function getRankTrends(searchParams: URLSearchParams): Promise<RankTrendsResponse> {
   const query = searchParams.toString();
-  return request<RankTrendsResponse>(`/api/v1/stats/rank-trends${query ? `?${query}` : ""}`);
+  return cachedGet<RankTrendsResponse>(
+    `/api/v1/stats/rank-trends${query ? `?${query}` : ""}`,
+    statsReadTtlMs,
+  );
 }
 
 // The career-stats "rank average" cohorts for the viewed player's filter
@@ -158,11 +256,17 @@ export function getRankBenchmarkCohorts(
 ): Promise<RankBenchmarkCohortsResponse> {
   const params = new URLSearchParams(searchParams);
   params.set("player-id", `${platform}:${platformPlayerId}`);
-  return request<RankBenchmarkCohortsResponse>(`/api/v1/stats/rank-benchmark?${params.toString()}`);
+  return cachedGet<RankBenchmarkCohortsResponse>(
+    `/api/v1/stats/rank-benchmark?${params.toString()}`,
+    statsReadTtlMs,
+  );
 }
 
 export function listReplayFilterOptions(): Promise<ReplayFilterOptionsResponse> {
-  return request<ReplayFilterOptionsResponse>("/api/v1/replays/filter-options");
+  return cachedGet<ReplayFilterOptionsResponse>(
+    "/api/v1/replays/filter-options",
+    filterOptionsTtlMs,
+  );
 }
 
 export type ReplayGroupListScope = "mine" | "all";
@@ -221,6 +325,9 @@ export function createReplayGroup(body: {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+  }).then((response) => {
+    invalidateDataCaches();
+    return response;
   });
 }
 
@@ -237,6 +344,10 @@ export function updateReplayGroup(
     method: "PATCH",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+  }).then((response) => {
+    invalidateDataCaches();
+    clearCrossReplayEventsCache();
+    return response;
   });
 }
 
@@ -260,7 +371,12 @@ export function setReplayVisibility(
   return request<ReplayResponse>(
     `/api/v1/replays/${encodeURIComponent(replayId)}/visibility`,
     jsonBody("PATCH", { visibility }),
-  );
+  ).then((replay) => {
+    cacheReplay(replay);
+    clearCrossReplayEventsCache();
+    invalidateDataCaches();
+    return replay;
+  });
 }
 
 export function listReplayShares(replayId: string): Promise<ListSharesResponse> {
@@ -271,7 +387,10 @@ export function addReplayShare(replayId: string, target: ShareTarget): Promise<L
   return request<ListSharesResponse>(
     `/api/v1/replays/${encodeURIComponent(replayId)}/shares`,
     jsonBody("POST", target),
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    return response;
+  });
 }
 
 export function removeReplayShare(
@@ -281,7 +400,10 @@ export function removeReplayShare(
   return request<ListSharesResponse>(
     `/api/v1/replays/${encodeURIComponent(replayId)}/shares`,
     jsonBody("DELETE", target),
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    return response;
+  });
 }
 
 export function listReplayGroupShares(groupId: string): Promise<ListSharesResponse> {
@@ -295,7 +417,10 @@ export function addReplayGroupShare(
   return request<ListSharesResponse>(
     `/api/v1/replay-groups/${encodeURIComponent(groupId)}/shares`,
     jsonBody("POST", target),
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    return response;
+  });
 }
 
 export function removeReplayGroupShare(
@@ -305,7 +430,10 @@ export function removeReplayGroupShare(
   return request<ListSharesResponse>(
     `/api/v1/replay-groups/${encodeURIComponent(groupId)}/shares`,
     jsonBody("DELETE", target),
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    return response;
+  });
 }
 
 function playerStatsBase(platform: string, platformPlayerId: string): string {
@@ -319,10 +447,13 @@ export function setPlayerStatsVisibility(
   platformPlayerId: string,
   visibility: Visibility,
 ): Promise<{ platform: string; platform_player_id: string; visibility: Visibility }> {
-  return request(
+  return request<{ platform: string; platform_player_id: string; visibility: Visibility }>(
     `${playerStatsBase(platform, platformPlayerId)}/stats-visibility`,
     jsonBody("PUT", { visibility }),
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    return response;
+  });
 }
 
 export function listPlayerStatsShares(
@@ -340,7 +471,10 @@ export function addPlayerStatsShare(
   return request<ListSharesResponse>(
     `${playerStatsBase(platform, platformPlayerId)}/stats-shares`,
     jsonBody("POST", target),
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    return response;
+  });
 }
 
 export function removePlayerStatsShare(
@@ -351,14 +485,22 @@ export function removePlayerStatsShare(
   return request<ListSharesResponse>(
     `${playerStatsBase(platform, platformPlayerId)}/stats-shares`,
     jsonBody("DELETE", target),
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    return response;
+  });
 }
 
 export function updateUserSettings(body: {
   default_replay_visibility?: Visibility;
   default_group_visibility?: Visibility;
 }): Promise<CurrentUserResponse> {
-  return request<CurrentUserResponse>("/api/v1/me/settings", jsonBody("PATCH", body));
+  return request<CurrentUserResponse>("/api/v1/me/settings", jsonBody("PATCH", body)).then(
+    (response) => {
+      invalidateDataCaches();
+      return response;
+    },
+  );
 }
 
 export function createBallchasingMirror(body: {
@@ -370,6 +512,10 @@ export function createBallchasingMirror(body: {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+  }).then((response) => {
+    invalidateDataCaches();
+    clearCrossReplayEventsCache();
+    return response;
   });
 }
 
@@ -377,7 +523,11 @@ export function syncBallchasingGroup(groupId: string): Promise<ReplayGroupRespon
   return request<ReplayGroupResponse>(
     `/api/v1/replay-groups/${encodeURIComponent(groupId)}/ballchasing-sync`,
     { method: "POST" },
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    clearCrossReplayEventsCache();
+    return response;
+  });
 }
 
 export function addReplaysToGroup(
@@ -391,7 +541,11 @@ export function addReplaysToGroup(
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ replay_ids: replayIds }),
     },
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    clearCrossReplayEventsCache();
+    return response;
+  });
 }
 
 export function addMatchingReplaysToGroup(
@@ -412,7 +566,11 @@ export function removeReplaysFromGroup(
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ replay_ids: replayIds }),
     },
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    clearCrossReplayEventsCache();
+    return response;
+  });
 }
 
 export function removeMatchingReplaysFromGroup(
@@ -437,7 +595,11 @@ function updateMatchingReplayGroupReplays(
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ replay_filter_query: params.toString() }),
     },
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    clearCrossReplayEventsCache();
+    return response;
+  });
 }
 
 export function listReplayGroupManagers(groupId: string): Promise<ListReplayGroupManagersResponse> {
@@ -488,6 +650,8 @@ export async function deleteReplayGroup(groupId: string): Promise<void> {
     const body = await response.text();
     throw new Error(apiErrorMessage(body) || `${response.status} ${response.statusText}`);
   }
+  invalidateDataCaches();
+  clearCrossReplayEventsCache();
 }
 
 // Deletes a replay and all of its derived data. Returns 204 with no body, so it
@@ -506,6 +670,7 @@ export async function deleteReplay(replayId: string): Promise<void> {
     const body = await response.text();
     throw new Error(apiErrorMessage(body) || `${response.status} ${response.statusText}`);
   }
+  invalidateReplayMutation(replayId);
 }
 
 export function listReplayProcessingDiagnostics(
@@ -547,6 +712,11 @@ export function listReplayProcessingQueue(
 export function reprocessFailedQueueJobs(): Promise<ReprocessFailedQueueJobsResponse> {
   return request<ReprocessFailedQueueJobsResponse>("/api/v1/admin/replays/queue/reprocess-failed", {
     method: "POST",
+  }).then((response) => {
+    replayCache.clear();
+    replayEventsCache.clear();
+    invalidateDataCaches();
+    return response;
   });
 }
 
@@ -598,7 +768,10 @@ export function getReplayStatAggregates(replayId: string): Promise<StatAggregate
     "replay-id": replayId,
     count: "200",
   });
-  return request<StatAggregateSetResponse>(`/api/v1/stats/aggregates?${params.toString()}`);
+  return cachedGet<StatAggregateSetResponse>(
+    `/api/v1/stats/aggregates?${params.toString()}`,
+    statsReadTtlMs,
+  );
 }
 
 export function getReplayGroupStatAggregates(
@@ -609,7 +782,10 @@ export function getReplayGroupStatAggregates(
   params.set("group", groupId);
   params.set("count", "200");
   withMaterializedStatsDefault(params);
-  return request<StatAggregateSetResponse>(`/api/v1/stats/aggregates?${params.toString()}`);
+  return cachedGet<StatAggregateSetResponse>(
+    `/api/v1/stats/aggregates?${params.toString()}`,
+    statsReadTtlMs,
+  );
 }
 
 // Per-player breakdown across a replay group: one aggregate block per
@@ -629,7 +805,10 @@ export function getReplayGroupPlayerAggregates(
     params.append("stat-term", term);
   }
   withMaterializedStatsDefault(params);
-  return request<StatAggregateSetResponse>(`/api/v1/stats/aggregates?${params.toString()}`);
+  return cachedGet<StatAggregateSetResponse>(
+    `/api/v1/stats/aggregates?${params.toString()}`,
+    statsReadTtlMs,
+  );
 }
 
 // Stat reads default to the materialized tables (fast). The server also defaults
@@ -667,11 +846,18 @@ export function getPlayerStatAggregates(
     params.append("stat-term", term);
   }
   withMaterializedStatsDefault(params);
-  return request<StatAggregateSetResponse>(`/api/v1/stats/aggregates?${params.toString()}`);
+  return cachedGet<StatAggregateSetResponse>(
+    `/api/v1/stats/aggregates?${params.toString()}`,
+    statsReadTtlMs,
+  );
 }
 
 export function getProcessingVersion(): Promise<ProcessingVersionResponse> {
-  return request<ProcessingVersionResponse>("/api/v1/processing-version");
+  return cachedGet<ProcessingVersionResponse>(
+    "/api/v1/processing-version",
+    staticMetadataTtlMs,
+    staticMetadataCache,
+  );
 }
 
 export function getPlayerProcessingVersions(
@@ -681,8 +867,9 @@ export function getPlayerProcessingVersions(
 ): Promise<ProcessingVersionBreakdownResponse> {
   const params = new URLSearchParams(searchParams);
   params.set("player-id", `${platform}:${platformPlayerId}`);
-  return request<ProcessingVersionBreakdownResponse>(
+  return cachedGet<ProcessingVersionBreakdownResponse>(
     `/api/v1/stats/processing-versions?${params.toString()}`,
+    statsReadTtlMs,
   );
 }
 
@@ -694,7 +881,10 @@ export function getPlayerStatOverview(
   const params = new URLSearchParams(searchParams);
   params.set("player-id", `${platform}:${platformPlayerId}`);
   withMaterializedStatsDefault(params);
-  return request<PlayerStatOverviewResponse>(`/api/v1/stats/player-overview?${params.toString()}`);
+  return cachedGet<PlayerStatOverviewResponse>(
+    `/api/v1/stats/player-overview?${params.toString()}`,
+    statsReadTtlMs,
+  );
 }
 
 export function getPlayerTimeline(
@@ -704,7 +894,10 @@ export function getPlayerTimeline(
 ): Promise<PlayerTimelineResponse> {
   const params = new URLSearchParams(searchParams);
   params.set("player-id", `${platform}:${platformPlayerId}`);
-  return request<PlayerTimelineResponse>(`/api/v1/stats/player-timeline?${params.toString()}`);
+  return cachedGet<PlayerTimelineResponse>(
+    `/api/v1/stats/player-timeline?${params.toString()}`,
+    statsReadTtlMs,
+  );
 }
 
 export function getPlayerKickoffSummary(
@@ -720,8 +913,9 @@ export function getPlayerKickoffSummary(
   }
   params.set("include-samples", "false");
   withMaterializedStatsDefault(params);
-  return request<EventStatSummaryResponse>(
+  return cachedGet<EventStatSummaryResponse>(
     `/api/v1/stats/events/kickoff/summary?${params.toString()}`,
+    statsReadTtlMs,
   );
 }
 
@@ -733,8 +927,9 @@ export function getPlayerPossessionSummary(
   const params = new URLSearchParams(searchParams);
   params.set("player-id", `${platform}:${platformPlayerId}`);
   withMaterializedStatsDefault(params);
-  return request<PossessionSummaryResponse>(
+  return cachedGet<PossessionSummaryResponse>(
     `/api/v1/stats/possession/summary?${params.toString()}`,
+    statsReadTtlMs,
   );
 }
 
@@ -746,8 +941,9 @@ export function getPlayerPositioningSummary(
   const params = new URLSearchParams(searchParams);
   params.set("player-id", `${platform}:${platformPlayerId}`);
   withMaterializedStatsDefault(params);
-  return request<PositioningSummaryResponse>(
+  return cachedGet<PositioningSummaryResponse>(
     `/api/v1/stats/positioning/summary?${params.toString()}`,
+    statsReadTtlMs,
   );
 }
 
@@ -759,23 +955,56 @@ export function getPlayerMovementSummary(
   const params = new URLSearchParams(searchParams);
   params.set("player-id", `${platform}:${platformPlayerId}`);
   withMaterializedStatsDefault(params);
-  return request<MovementSummaryResponse>(`/api/v1/stats/movement/summary?${params.toString()}`);
+  return cachedGet<MovementSummaryResponse>(
+    `/api/v1/stats/movement/summary?${params.toString()}`,
+    statsReadTtlMs,
+  );
 }
 
-export async function listReplayEvents(
+async function fetchPaginatedEvents(
+  cacheKey: string,
+  buildPageParams: (offset: number) => URLSearchParams,
+): Promise<MechanicEventsResponse> {
+  const cached = getCachedReplayEvents(cacheKey);
+  if (cached) return cached;
+
+  const dedupKey = `events:${requestCacheKey(cacheKey, true, getAccessToken())}`;
+  const generation = inFlightGets.generation;
+  return inFlightGets.run(dedupKey, async () => {
+    const events: MechanicEventsResponse["events"] = [];
+    let offset = 0;
+    let nextOffset: number | null = 0;
+
+    while (nextOffset != null && events.length < maxReplayEvents) {
+      const params = buildPageParams(offset);
+      const response = await executeRequest<MechanicEventsResponse>(
+        `/api/v1/events?${params.toString()}`,
+      );
+      events.push(...response.events);
+      nextOffset = response.next_offset;
+      offset = nextOffset ?? offset;
+    }
+
+    const response = {
+      events,
+      count: events.length,
+      offset: 0,
+      next_offset: nextOffset,
+    };
+    if (inFlightGets.generation === generation) {
+      cacheReplayEvents(cacheKey, response);
+    }
+    return response;
+  });
+}
+
+export function listReplayEvents(
   replayId: string,
   eventTypes: string[] = [],
   processedAt: string | null = null,
 ): Promise<MechanicEventsResponse> {
   const cacheKey = replayEventsKey(replayId, eventTypes, processedAt);
-  const cached = getCachedReplayEvents(cacheKey);
-  if (cached) return cached;
-
-  const events: MechanicEventsResponse["events"] = [];
-  let offset = 0;
-  let nextOffset: number | null = 0;
-
-  while (nextOffset != null && events.length < maxReplayEvents) {
+  return fetchPaginatedEvents(cacheKey, (offset) => {
     const params = new URLSearchParams({
       "replay-id": replayId,
       count: String(eventPageSize),
@@ -784,35 +1013,16 @@ export async function listReplayEvents(
     for (const eventType of eventTypes) {
       params.append("event-type", eventType);
     }
-    const response = await request<MechanicEventsResponse>(`/api/v1/events?${params.toString()}`);
-    events.push(...response.events);
-    nextOffset = response.next_offset;
-    offset = nextOffset ?? offset;
-  }
-
-  const response = {
-    events,
-    count: events.length,
-    offset: 0,
-    next_offset: nextOffset,
-  };
-  cacheReplayEvents(cacheKey, response);
-  return response;
+    return params;
+  });
 }
 
-export async function listReplayGroupEvents(
+export function listReplayGroupEvents(
   groupId: string,
   eventTypes: string[] = [],
 ): Promise<MechanicEventsResponse> {
   const cacheKey = replayEventsKey(`group:${groupId}`, eventTypes, null);
-  const cached = getCachedReplayEvents(cacheKey);
-  if (cached) return cached;
-
-  const events: MechanicEventsResponse["events"] = [];
-  let offset = 0;
-  let nextOffset: number | null = 0;
-
-  while (nextOffset != null && events.length < maxReplayEvents) {
+  return fetchPaginatedEvents(cacheKey, (offset) => {
     const params = new URLSearchParams({
       group: groupId,
       count: String(eventPageSize),
@@ -821,25 +1031,13 @@ export async function listReplayGroupEvents(
     for (const eventType of eventTypes) {
       params.append("event-type", eventType);
     }
-    const response = await request<MechanicEventsResponse>(`/api/v1/events?${params.toString()}`);
-    events.push(...response.events);
-    nextOffset = response.next_offset;
-    offset = nextOffset ?? offset;
-  }
-
-  const response = {
-    events,
-    count: events.length,
-    offset: 0,
-    next_offset: nextOffset,
-  };
-  cacheReplayEvents(cacheKey, response);
-  return response;
+    return params;
+  });
 }
 
 // Cross-replay variant of listReplayEvents: every event whose primary subject is
 // the given player (platform:platform_player_id), e.g. all goals they scored.
-export async function listPlayerEvents(
+export function listPlayerEvents(
   playerId: string,
   eventTypes: string[] = [],
   searchParams: URLSearchParams = new URLSearchParams(),
@@ -853,49 +1051,36 @@ export async function listPlayerEvents(
     eventTypes,
     null,
   );
-  const cached = getCachedReplayEvents(cacheKey);
-  if (cached) return cached;
-
-  const events: MechanicEventsResponse["events"] = [];
-  let offset = 0;
-  let nextOffset: number | null = 0;
-
-  while (nextOffset != null && events.length < maxReplayEvents) {
+  return fetchPaginatedEvents(cacheKey, (offset) => {
     const params = new URLSearchParams(scopedParams);
     params.set("count", String(eventPageSize));
     params.set("offset", String(offset));
     for (const eventType of eventTypes) {
       params.append("event-type", eventType);
     }
-    const response = await request<MechanicEventsResponse>(`/api/v1/events?${params.toString()}`);
-    events.push(...response.events);
-    nextOffset = response.next_offset;
-    offset = nextOffset ?? offset;
-  }
-
-  const response = {
-    events,
-    count: events.length,
-    offset: 0,
-    next_offset: nextOffset,
-  };
-  cacheReplayEvents(cacheKey, response);
-  return response;
+    return params;
+  });
 }
 
 export function listEventTypes(): Promise<EventTypesResponse> {
-  return request<EventTypesResponse>("/api/v1/events/types");
+  return cachedGet<EventTypesResponse>(
+    "/api/v1/events/types",
+    staticMetadataTtlMs,
+    staticMetadataCache,
+  );
 }
 
 export function listBoostTracks(replayId: string): Promise<BoostTracksResponse> {
-  return request<BoostTracksResponse>(
+  return cachedGet<BoostTracksResponse>(
     `/api/v1/replays/${encodeURIComponent(replayId)}/stats/boost-tracks`,
+    statsReadTtlMs,
   );
 }
 
 export function listReplayGroupBoostTotals(groupId: string): Promise<GroupBoostTotalsResponse> {
-  return request<GroupBoostTotalsResponse>(
+  return cachedGet<GroupBoostTotalsResponse>(
     `/api/v1/replay-groups/${encodeURIComponent(groupId)}/stats/boost-totals`,
+    statsReadTtlMs,
   );
 }
 
@@ -908,13 +1093,16 @@ export function getPlayerBoostTotals(
   params.set("player-id", `${platform}:${platformPlayerId}`);
   params.set("include-teammates", "true");
   withMaterializedStatsDefault(params);
-  return request<PlayerBoostTotalsResponse>(`/api/v1/stats/boost-totals?${params.toString()}`);
+  return cachedGet<PlayerBoostTotalsResponse>(
+    `/api/v1/stats/boost-totals?${params.toString()}`,
+    statsReadTtlMs,
+  );
 }
 
 // Fetch every per-game outcome row for the player's filtered replay set,
 // looping pages until the server reports no next offset (rows are tiny, so the
 // Outcomes page computes all distributions client-side from the full set).
-export async function getPlayerGameOutcomes(
+export function getPlayerGameOutcomes(
   platform: string,
   platformPlayerId: string,
   searchParams: URLSearchParams = new URLSearchParams(),
@@ -924,19 +1112,34 @@ export async function getPlayerGameOutcomes(
   scopedParams.delete("count");
   scopedParams.delete("offset");
 
-  const games: GameOutcomeRow[] = [];
-  let offset: number | null = 0;
-  while (offset != null) {
-    const params = new URLSearchParams(scopedParams);
-    params.set("count", "2000");
-    params.set("offset", String(offset));
-    const response = await request<GameOutcomesResponse>(
-      `/api/v1/stats/game-outcomes?${params.toString()}`,
-    );
-    games.push(...response.games);
-    offset = response.next_offset;
+  const cacheKey = requestCacheKey(
+    `/api/v1/stats/game-outcomes?${scopedParams.toString()}`,
+    true,
+    getAccessToken(),
+  );
+  const cached = dataReadCache.get(cacheKey);
+  if (cached !== undefined) {
+    return Promise.resolve(cached as GameOutcomeRow[]);
   }
-  return games;
+  const generation = inFlightGets.generation;
+  return inFlightGets.run(cacheKey, async () => {
+    const games: GameOutcomeRow[] = [];
+    let offset: number | null = 0;
+    while (offset != null) {
+      const params = new URLSearchParams(scopedParams);
+      params.set("count", "2000");
+      params.set("offset", String(offset));
+      const response = await executeRequest<GameOutcomesResponse>(
+        `/api/v1/stats/game-outcomes?${params.toString()}`,
+      );
+      games.push(...response.games);
+      offset = response.next_offset;
+    }
+    if (inFlightGets.generation === generation) {
+      dataReadCache.set(cacheKey, games, statsReadTtlMs);
+    }
+    return games;
+  });
 }
 
 export function getPlayerBoostPadControl(
@@ -947,7 +1150,10 @@ export function getPlayerBoostPadControl(
   const params = new URLSearchParams(searchParams);
   params.set("player-id", `${platform}:${platformPlayerId}`);
   params.set("include-teammates", "true");
-  return request<BoostPadControlResponse>(`/api/v1/stats/boost-pad-control?${params.toString()}`);
+  return cachedGet<BoostPadControlResponse>(
+    `/api/v1/stats/boost-pad-control?${params.toString()}`,
+    statsReadTtlMs,
+  );
 }
 
 export function getPlayerProfile(
@@ -957,8 +1163,9 @@ export function getPlayerProfile(
 ): Promise<PlayerProfileResponse> {
   const query = searchParams.toString();
   const suffix = query ? `?${query}` : "";
-  return request<PlayerProfileResponse>(
+  return cachedGet<PlayerProfileResponse>(
     `/api/v1/players/${encodeURIComponent(platform)}/id/${encodeURIComponent(platformPlayerId)}${suffix}`,
+    statsReadTtlMs,
   );
 }
 
@@ -969,8 +1176,9 @@ export function getPlayerProfileByRef(
 ): Promise<PlayerProfileResponse> {
   const query = searchParams.toString();
   const suffix = query ? `?${query}` : "";
-  return request<PlayerProfileResponse>(
+  return cachedGet<PlayerProfileResponse>(
     `/api/v1/players/${encodeURIComponent(platform)}/${encodeURIComponent(playerRef)}${suffix}`,
+    statsReadTtlMs,
   );
 }
 
@@ -1002,7 +1210,10 @@ export function setPlayerIdentityTag(
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     },
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    return response;
+  });
 }
 
 export function deletePlayerIdentityTag(
@@ -1013,7 +1224,9 @@ export function deletePlayerIdentityTag(
   return request<void>(
     `/api/v1/players/${encodeURIComponent(platform)}/id/${encodeURIComponent(platformPlayerId)}/tags/${encodeURIComponent(tag)}`,
     { method: "DELETE" },
-  );
+  ).then(() => {
+    invalidateDataCaches();
+  });
 }
 
 export function listPlayerReports(searchParams: URLSearchParams): Promise<PlayerReportsResponse> {
@@ -1032,11 +1245,18 @@ export function reviewPlayerReport(
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     },
-  );
+  ).then((response) => {
+    invalidateDataCaches();
+    return response;
+  });
 }
 
 export function getAuthOptions(): Promise<AuthOptionsResponse> {
-  return request<AuthOptionsResponse>("/api/v1/auth/options");
+  return cachedGet<AuthOptionsResponse>(
+    "/api/v1/auth/options",
+    staticMetadataTtlMs,
+    staticMetadataCache,
+  );
 }
 
 export function getCurrentUser(): Promise<CurrentUserResponse> {
@@ -1108,7 +1328,10 @@ export function reprocessReplay(
   return request<ReprocessReplayResponse>(
     `/api/v1/replays/${encodeURIComponent(replayId)}/reprocess${query}`,
     { method: "POST" },
-  );
+  ).then((response) => {
+    invalidateReplayMutation(replayId);
+    return response;
+  });
 }
 
 export interface ReprocessReplaysBatchResponse {
@@ -1135,6 +1358,11 @@ export function reprocessReplaysBatch(options: {
       force: options.force ?? false,
       concurrency: options.concurrency,
     }),
+  }).then((response) => {
+    replayCache.clear();
+    replayEventsCache.clear();
+    invalidateDataCaches();
+    return response;
   });
 }
 
@@ -1156,7 +1384,10 @@ export function reprocessReplayClient(
   return request<ReprocessReplayClientResponse>(
     `/api/v1/replays/${encodeURIComponent(replayId)}/reprocess/client`,
     { method: "POST", headers: { "content-type": "application/json" }, body },
-  );
+  ).then((response) => {
+    invalidateReplayMutation(replayId);
+    return response;
+  });
 }
 
 export async function uploadReplay(file: File): Promise<ReplayResponse> {
@@ -1166,6 +1397,9 @@ export async function uploadReplay(file: File): Promise<ReplayResponse> {
     method: "POST",
     body,
   });
+  cacheReplay(result.replay);
+  clearCrossReplayEventsCache();
+  invalidateDataCaches();
   return result.replay;
 }
 
@@ -1222,58 +1456,17 @@ export function reviewCampaignLabelsExportUrl(campaignId: string): string {
 }
 
 function cacheReplays(replays: ReplayResponse[]): void {
-  try {
-    const cache = readReplayCache();
-    for (const replay of replays) {
-      cache[replay.id] = replay;
-    }
-    writeReplayCache(cache);
-  } catch {
-    // Browser storage is an opportunistic cache; API calls should still succeed
-    // when the session quota is full or storage is unavailable.
+  for (const replay of replays) {
+    replayCache.set(replay.id, replay);
   }
 }
 
 function cacheReplay(replay: ReplayResponse): void {
-  cacheReplays([replay]);
+  replayCache.set(replay.id, replay);
 }
 
 function getCachedReplay(replayId: string): ReplayResponse | null {
-  return readReplayCache()[replayId] ?? null;
-}
-
-function readReplayCache(): Record<string, ReplayResponse> {
-  try {
-    const raw = sessionStorage.getItem(replayCacheKey);
-    return raw ? (JSON.parse(raw) as Record<string, ReplayResponse>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeReplayCache(cache: Record<string, ReplayResponse>): void {
-  const entries = Object.entries(cache).slice(-maxCachedReplays);
-  while (entries.length > 0) {
-    const serialized = JSON.stringify(Object.fromEntries(entries));
-    if (serialized.length <= maxReplayCacheCharacters && tryWriteReplayCache(serialized)) {
-      return;
-    }
-    entries.splice(0, Math.max(1, Math.ceil(entries.length / 2)));
-  }
-  try {
-    sessionStorage.removeItem(replayCacheKey);
-  } catch {
-    // Storage access itself may be disabled.
-  }
-}
-
-function tryWriteReplayCache(serialized: string): boolean {
-  try {
-    sessionStorage.setItem(replayCacheKey, serialized);
-    return true;
-  } catch {
-    return false;
-  }
+  return replayCache.get(replayId) ?? null;
 }
 
 function replayEventsKey(
@@ -1286,34 +1479,17 @@ function replayEventsKey(
 }
 
 function cacheReplayEvents(cacheKey: string, response: MechanicEventsResponse): void {
-  try {
-    const cache = readReplayEventsCache();
-    const scope = cacheKey.split("::")[0];
-    const replayId = scope.split("@")[0];
-    for (const key of Object.keys(cache)) {
-      const keyScope = key.split("::")[0];
-      if (keyScope !== scope && keyScope.split("@")[0] === replayId) {
-        delete cache[key];
-      }
-    }
-    cache[cacheKey] = response;
-    sessionStorage.setItem(replayEventsCacheKey, JSON.stringify(cache));
-  } catch {
-    // Large replay event streams can exceed browser storage quota; fetching still succeeded.
-  }
+  const scope = cacheKey.split("::")[0];
+  const replayId = scope.split("@")[0];
+  replayEventsCache.deleteWhere((key) => {
+    const keyScope = key.split("::")[0];
+    return keyScope !== scope && keyScope.split("@")[0] === replayId;
+  });
+  replayEventsCache.set(cacheKey, response);
 }
 
 function getCachedReplayEvents(cacheKey: string): MechanicEventsResponse | null {
-  return readReplayEventsCache()[cacheKey] ?? null;
-}
-
-function readReplayEventsCache(): Record<string, MechanicEventsResponse> {
-  try {
-    const raw = sessionStorage.getItem(replayEventsCacheKey);
-    return raw ? (JSON.parse(raw) as Record<string, MechanicEventsResponse>) : {};
-  } catch {
-    return {};
-  }
+  return replayEventsCache.get(cacheKey) ?? null;
 }
 
 // --- Processed mistake reviews ---------------------------------------------
