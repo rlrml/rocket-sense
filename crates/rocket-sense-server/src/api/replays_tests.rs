@@ -1002,7 +1002,9 @@ fn accumulate_group_boost_tracks_ignores_tracks_without_a_player() {
 fn group_boost_totals_queries_use_materialized_table_with_unmaterialized_fallback() {
     let materialized = super::GROUP_BOOST_TOTALS_MATERIALIZED_SQL;
     assert!(materialized.contains("JOIN player_replay_boost b"));
-    assert!(materialized.contains("MAX(tracked_seconds) AS replay_duration"));
+    assert!(materialized.contains(
+        "COALESCE(MAX(replay_duration_seconds), MAX(tracked_seconds)) AS replay_duration"
+    ));
     assert!(materialized.contains("GROUP BY gbr.player_subject_id"));
     assert!(!materialized.contains("replay_boost_tracks"));
 

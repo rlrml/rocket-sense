@@ -2199,6 +2199,7 @@ const GROUP_BOOST_TOTALS_MATERIALIZED_SQL: &str = r#"
             b.team,
             r.replay_date,
             r.created_at,
+            r.duration_seconds AS replay_duration_seconds,
             b.boost_used,
             b.boost_used_supersonic,
             b.boost_amount_weighted_sum,
@@ -2217,8 +2218,12 @@ const GROUP_BOOST_TOTALS_MATERIALIZED_SQL: &str = r#"
         WHERE gr.group_id = $1
           AND r.canonical_analysis_run_id IS NOT NULL
     ),
+    -- The JSONB path uses the last boost sample time; a player's tracked_seconds
+    -- omits the pre-first-sample stretch, so prefer the replay's own duration.
     replay_durations AS (
-        SELECT replay_id, MAX(tracked_seconds) AS replay_duration
+        SELECT
+            replay_id,
+            COALESCE(MAX(replay_duration_seconds), MAX(tracked_seconds)) AS replay_duration
         FROM group_boost_rows
         GROUP BY replay_id
     ),
