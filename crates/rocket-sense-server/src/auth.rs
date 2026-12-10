@@ -273,25 +273,26 @@ impl AuthError {
     }
 }
 
-/// Ensure the authenticated user exists, apply any bootstrap admin promotion
-/// (when their email is configured in `admin_emails`), and return whether they
-/// are currently an admin.
-///
-/// Admin status is resolved from the database on demand rather than baked into
-/// the (non-expiring) access token, so promotions and demotions take effect
-/// immediately. The seed promotion is persisted so a configured admin keeps
-/// their status even if the email is later removed from the allowlist.
-pub async fn resolve_is_admin(
-    pool: &PgPool,
-    user: &AuthUser,
-    admin_emails: &[String],
-) -> Result<bool, sqlx::Error> {
-    let seed_admin = admin_emails.iter().any(|email| {
+fn is_seed_admin(user: &AuthUser, admin_emails: &[String]) -> bool {
+    admin_emails.iter().any(|email| {
         user.email
             .as_deref()
             .is_some_and(|user_email| email.eq_ignore_ascii_case(user_email))
-    });
+    })
+}
 
+fn needs_admin_upsert(existing_is_admin: Option<bool>, seed_admin: bool) -> bool {
+    match existing_is_admin {
+        Some(is_admin) => seed_admin && !is_admin,
+        None => true,
+    }
+}
+
+async fn upsert_user_and_identity(
+    pool: &PgPool,
+    user: &AuthUser,
+    seed_admin: bool,
+) -> Result<bool, sqlx::Error> {
     let is_admin: bool = sqlx::query_scalar(
         r#"
         INSERT INTO users (id, primary_email, display_name, is_admin)
@@ -314,6 +315,43 @@ pub async fn resolve_is_admin(
     upsert_auth_identity(pool, user).await?;
 
     Ok(is_admin)
+}
+
+/// Return whether the authenticated user is currently an admin, provisioning
+/// the user row or applying bootstrap admin promotion (from `admin_emails`)
+/// only when needed.
+///
+/// The fast path is a single read-only primary-key lookup on `users`, avoiding
+/// write-on-read row lock contention on read-only endpoints. Admin status is
+/// still resolved from the database on demand rather than baked into the
+/// (non-expiring) access token, so promotions and demotions take effect
+/// immediately. Seed promotions are persisted so a configured admin keeps
+/// their status even if the email is later removed from the allowlist.
+pub async fn resolve_is_admin(
+    pool: &PgPool,
+    user: &AuthUser,
+    admin_emails: &[String],
+) -> Result<bool, sqlx::Error> {
+    let seed_admin = is_seed_admin(user, admin_emails);
+
+    let existing_is_admin: Option<bool> = sqlx::query_scalar(
+        r#"
+        SELECT is_admin
+        FROM users
+        WHERE id = $1
+        "#,
+    )
+    .bind(user.id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(is_admin) = existing_is_admin {
+        if !needs_admin_upsert(Some(is_admin), seed_admin) {
+            return Ok(is_admin);
+        }
+    }
+
+    upsert_user_and_identity(pool, user, seed_admin).await
 }
 
 pub async fn persist_provider_login(
@@ -357,7 +395,10 @@ pub async fn persist_provider_login(
         ..user
     };
 
-    resolve_is_admin(pool, &resolved_user, admin_emails).await?;
+    // Always upsert on login so new provider identities link to the resolved
+    // user and profile fields / bootstrap promotions stay up to date.
+    let seed_admin = is_seed_admin(&resolved_user, admin_emails);
+    upsert_user_and_identity(pool, &resolved_user, seed_admin).await?;
 
     Ok(resolved_user)
 }
@@ -449,64 +490,5 @@ impl IntoResponse for AuthError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dev_token_round_trips_to_normalized_user() {
-        let token = issue_dev_token("Smoke@Test.Example".to_owned(), "test-secret")
-            .expect("dev token should be issued");
-        let user = AuthUser::from_access_token(&token.access_token, "test-secret")
-            .expect("dev token should validate");
-
-        assert_eq!(user.email.as_deref(), Some("smoke@test.example"));
-        assert_eq!(user.display_name, "smoke@test.example");
-        assert_eq!(user.provider_name, "dev");
-        assert_eq!(user.provider_subject, "smoke@test.example");
-        assert_eq!(user.id, stable_user_id("dev", "smoke@test.example"));
-        assert_eq!(token.expires_in_seconds, None);
-    }
-
-    #[test]
-    fn issued_tokens_do_not_include_expiration() {
-        let token = issue_dev_token("smoke@test.example".to_owned(), "test-secret")
-            .expect("dev token should be issued");
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_required_spec_claims(&["iss"]);
-        validation.set_issuer(&[TOKEN_ISSUER]);
-
-        let decoded = decode::<AccessTokenClaims>(
-            &token.access_token,
-            &DecodingKey::from_secret("test-secret".as_bytes()),
-            &validation,
-        )
-        .expect("token should decode");
-
-        assert_eq!(decoded.claims.exp, None);
-    }
-
-    #[test]
-    fn expired_legacy_tokens_are_rejected() {
-        let user = AuthUser::from_dev_email("smoke@test.example".to_owned())
-            .expect("dev user should be valid");
-        let issued_at = Utc::now() - chrono::Duration::hours(2);
-        let claims = AccessTokenClaims {
-            iss: TOKEN_ISSUER.to_owned(),
-            sub: user.id.to_string(),
-            email: user.email,
-            display_name: Some(user.display_name),
-            provider_name: Some(user.provider_name),
-            provider_subject: Some(user.provider_subject),
-            iat: issued_at.timestamp() as usize,
-            exp: Some((issued_at + chrono::Duration::hours(1)).timestamp() as usize),
-        };
-        let token = encode(
-            &Header::new(Algorithm::HS256),
-            &claims,
-            &EncodingKey::from_secret("test-secret".as_bytes()),
-        )
-        .expect("legacy token should encode");
-
-        assert!(AuthUser::from_access_token(&token, "test-secret").is_err());
-    }
-}
+#[path = "auth_tests.rs"]
+mod tests;
