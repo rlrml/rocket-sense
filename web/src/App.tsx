@@ -132,13 +132,9 @@ export function App() {
   const previewReplayId = replayContextRouteId(location.pathname);
   const [primaryNavOpen, setPrimaryNavOpen] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
-  const [previewWarmupStatus, setPreviewWarmupStatus] = useState<PreviewPlayerWarmupStatus>(
-    getPreviewPlayerWarmupStatus,
-  );
   const visibleNavItems = navItems.filter((item) => !item.adminOnly || currentUser?.is_admin);
 
   useEffect(() => schedulePreviewPlayerWarmup(previewReplayId), [previewReplayId]);
-  useEffect(() => subscribePreviewPlayerWarmupStatus(setPreviewWarmupStatus), []);
   useEffect(() => setPrimaryNavOpen(false), [location.pathname]);
 
   async function handleLogout() {
@@ -191,7 +187,7 @@ export function App() {
           ))}
         </nav>
         <div className="top-bar-actions">
-          <PreviewPlayerWarmupIndicator status={previewWarmupStatus} />
+          <PreviewPlayerWarmupIndicator />
           {currentUser ? (
             <div className="top-bar-user">
               <Link className="top-bar-user-link" to="/account">
@@ -319,7 +315,9 @@ export function App() {
   );
 }
 
-function PreviewPlayerWarmupIndicator({ status }: { status: PreviewPlayerWarmupStatus }) {
+function PreviewPlayerWarmupIndicator() {
+  const [status, setStatus] = useState<PreviewPlayerWarmupStatus>(getPreviewPlayerWarmupStatus);
+  useEffect(() => subscribePreviewPlayerWarmupStatus(setStatus), []);
   const StateIcon =
     status === "ready"
       ? Check

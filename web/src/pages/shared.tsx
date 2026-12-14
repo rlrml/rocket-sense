@@ -13,15 +13,8 @@ import {
   Users,
   X,
 } from "lucide-react";
-import {
-  type MouseEvent as ReactMouseEvent,
-  type ReactNode,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   addMatchingReplaysToGroup,
   addReplayGroupManager,
@@ -53,7 +46,6 @@ import { ProviderLoginIcon, providerLabel } from "../providerIcons";
 import { RankBadge } from "../rank";
 import { buildSeasonOptions, compareSeasonCodes, formatSeasonLabel } from "../seasons";
 import { StalenessChip } from "../staleness";
-import { warmPreviewPlayerForReplay } from "../stats/playerWarmup";
 import type { StatGroup } from "../stats/registry";
 import type {
   CurrentUserResponse,
@@ -80,44 +72,9 @@ export function ReplayLink({
   className?: string;
   children: ReactNode;
 }) {
-  const navigate = useNavigate();
   const href = `/replays/${encodeURIComponent(replayId)}`;
-
-  function warm() {
-    void warmPreviewPlayerForReplay(replayId).catch((error: unknown) => {
-      console.debug("Replay player pre-navigation warmup failed:", error);
-    });
-  }
-
-  async function onClick(event: ReactMouseEvent<HTMLAnchorElement>) {
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      event.metaKey ||
-      event.altKey ||
-      event.ctrlKey ||
-      event.shiftKey
-    ) {
-      return;
-    }
-    event.preventDefault();
-    try {
-      await warmPreviewPlayerForReplay(replayId);
-    } catch (error) {
-      console.debug("Replay player pre-navigation warmup failed:", error);
-    }
-    navigate(href);
-  }
-
   return (
-    <Link
-      className={className}
-      to={href}
-      onPointerEnter={warm}
-      onFocus={warm}
-      onTouchStart={warm}
-      onClick={(event) => void onClick(event)}
-    >
+    <Link className={className} to={href}>
       {children}
     </Link>
   );

@@ -23,7 +23,6 @@ import { FavoritesSidebar } from "../favorites";
 import { mapDisplayName } from "../maps";
 import { normalizePlatform, platformLabel } from "../platform";
 import { formatSeasonLabel } from "../seasons";
-import { warmPreviewPlayerForReplay } from "../stats/playerWarmup";
 import type { ReplayResponse } from "../types";
 import {
   ErrorToast,
@@ -301,9 +300,6 @@ export function ReplayListPage() {
       return;
     }
     event.preventDefault();
-    void warmPreviewPlayerForReplay(replayId).catch((error: unknown) => {
-      console.debug("Replay player pre-navigation warmup failed:", error);
-    });
     navigate(`/replays/${encodeURIComponent(replayId)}`);
   }
 

@@ -10,6 +10,7 @@ import mistakeModelsUrl from "@rocket-sense/mistakes/mistake_models.json.gz?url"
 
 type WorkerRequest = {
   type: "compute";
+  requestId: number;
   replayId: string;
 };
 
@@ -18,14 +19,15 @@ type ProgressStage = "initializing" | "downloading" | "processing" | "encoding";
 type WorkerResponse =
   | {
       type: "progress";
+      requestId: number;
       stage: ProgressStage;
       message: string;
       progress: number | null;
       loadedBytes?: number;
       totalBytes?: number;
     }
-  | { type: "complete"; scaffoldJson: string }
-  | { type: "error"; message: string };
+  | { type: "complete"; requestId: number; scaffoldJson: string }
+  | { type: "error"; requestId: number; message: string };
 
 const workerScope = globalThis as unknown as {
   postMessage(message: WorkerResponse): void;
@@ -33,7 +35,18 @@ const workerScope = globalThis as unknown as {
 };
 const decoder = new TextDecoder();
 
+let subtrActorInitPromise: Promise<unknown> | null = null;
 let mistakeModelsPromise: Promise<MistakeModels> | null = null;
+
+function ensureSubtrActorInitialized(): Promise<unknown> {
+  if (!subtrActorInitPromise) {
+    subtrActorInitPromise = initSubtrActor().catch((error: unknown) => {
+      subtrActorInitPromise = null;
+      throw error;
+    });
+  }
+  return subtrActorInitPromise;
+}
 
 function post(message: WorkerResponse) {
   workerScope.postMessage(message);
@@ -90,7 +103,7 @@ function spliceMistakesIntoScaffoldJson(scaffoldText: string, mistakes: unknown)
   return JSON.stringify(scaffold);
 }
 
-async function readResponseBytes(response: Response): Promise<Uint8Array> {
+async function readResponseBytes(requestId: number, response: Response): Promise<Uint8Array> {
   const totalBytesHeader = response.headers.get("content-length");
   const totalBytes = totalBytesHeader ? Number(totalBytesHeader) : undefined;
 
@@ -99,6 +112,7 @@ async function readResponseBytes(response: Response): Promise<Uint8Array> {
     const loadedBytes = buffer.byteLength;
     post({
       type: "progress",
+      requestId,
       stage: "downloading",
       message: "Downloaded replay",
       progress: 1,
@@ -126,6 +140,7 @@ async function readResponseBytes(response: Response): Promise<Uint8Array> {
       lastReportedProgress = progress ?? lastReportedProgress;
       post({
         type: "progress",
+        requestId,
         stage: "downloading",
         message: "Downloading replay",
         progress,
@@ -144,6 +159,7 @@ async function readResponseBytes(response: Response): Promise<Uint8Array> {
 
   post({
     type: "progress",
+    requestId,
     stage: "downloading",
     message: "Downloaded replay",
     progress: 1,
@@ -153,38 +169,50 @@ async function readResponseBytes(response: Response): Promise<Uint8Array> {
   return bytes;
 }
 
-async function computeScaffoldJson(replayId: string): Promise<string> {
+async function computeScaffoldJson(requestId: number, replayId: string): Promise<string> {
   post({
     type: "progress",
+    requestId,
     stage: "initializing",
     message: "Initializing replay analyzer",
     progress: null,
   });
-  await initSubtrActor();
+
+  // Overlap WASM initialization, mistake model decompression/parsing, and the
+  // replay binary download instead of waiting on them sequentially.
+  const subtrInit = ensureSubtrActorInitialized();
+  const modelsReady = loadMistakeModels();
+  const responsePromise = fetch(replayFileUrl(replayId));
 
   post({
     type: "progress",
+    requestId,
     stage: "downloading",
     message: "Downloading replay",
     progress: null,
   });
-  const response = await fetch(replayFileUrl(replayId));
+  const response = await responsePromise;
   if (!response.ok) {
     throw new Error(`Failed to download replay (${response.status})`);
   }
 
-  const bytes = await readResponseBytes(response);
+  const bytes = await readResponseBytes(requestId, response);
+  await subtrInit;
   post({
     type: "progress",
+    requestId,
     stage: "processing",
     message: "Processing replay frames and mistakes",
     progress: null,
   });
   const scaffoldBytes = get_stats_timeline_json(bytes);
-  const mistakes = await collectMistakes(get_replay_frames_data(bytes));
+  const rawFrames = get_replay_frames_data(bytes);
+  await modelsReady;
+  const mistakes = await collectMistakes(rawFrames);
 
   post({
     type: "progress",
+    requestId,
     stage: "encoding",
     message: "Preparing upload",
     progress: null,
@@ -194,8 +222,9 @@ async function computeScaffoldJson(replayId: string): Promise<string> {
 
 workerScope.onmessage = (event: MessageEvent<WorkerRequest>) => {
   if (event.data.type !== "compute") return;
+  const { requestId, replayId } = event.data;
 
-  computeScaffoldJson(event.data.replayId)
-    .then((scaffoldJson) => post({ type: "complete", scaffoldJson }))
-    .catch((error: unknown) => post({ type: "error", message: errorMessage(error) }));
+  computeScaffoldJson(requestId, replayId)
+    .then((scaffoldJson) => post({ type: "complete", requestId, scaffoldJson }))
+    .catch((error: unknown) => post({ type: "error", requestId, message: errorMessage(error) }));
 };

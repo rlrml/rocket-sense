@@ -1,26 +1,9 @@
+import { LruCache } from "../apiCache";
 import { PLAYER_ASSET_BASE } from "./playerAssets";
 
 type PlayerWarmupModule = {
-  createBallchasingOverlayPlugin?: (options: Record<string, unknown>) => unknown;
-  createBoostPadsPlugin?: () => unknown;
-  createNameTagPlugin?: () => unknown;
-  createPlayerFromParsed?: (
-    container: HTMLElement,
-    loadedReplay: unknown,
-    options: Record<string, unknown>,
-  ) => WarmedReplayPlayer;
-  ensureBindingsReady?: () => Promise<void>;
-  fromReplayPlayerPlugin?: (plugin: unknown) => unknown;
   resolvePlayerAssetUrl?: (path: string, assetBase?: string | null) => string;
   setPlayerAssetBase?: (assetBase: string | null) => void;
-};
-
-type WarmedReplayPlayer = {
-  destroy?: () => void;
-  pause?: () => void;
-  ready?: Promise<void>;
-  render?: () => void;
-  setFreeCameraPreset?: (preset: string) => void;
 };
 
 type PreviewAsset = {
@@ -54,20 +37,28 @@ const PREVIEW_PLAYER_ASSETS: PreviewAsset[] = [
   { path: "draco/draco_decoder.wasm", as: "fetch" },
 ];
 
-const replayWarmupCache = new Map<string, Promise<void>>();
+const MAX_WARMED_REPLAYS = 6;
+const replayWarmupCache = new LruCache<string, Promise<void>>(MAX_WARMED_REPLAYS);
 const prefetchedUrls = new Set<string>();
 const statusListeners = new Set<(status: PreviewPlayerWarmupStatus) => void>();
 let warmupStatus: PreviewPlayerWarmupStatus = "idle";
 let runtimeWarmup: Promise<void> | null = null;
-let warmedPlayerContainer: HTMLDivElement | null = null;
 
+/**
+ * Schedule lightweight idle preloading only when the user is actually on a
+ * replay route. Non-replay routes avoid pulling Three.js / WASM / 3D assets
+ * into memory, and we intentionally do not create/destroy an offscreen WebGL
+ * context (destroying it discards compiled shaders anyway).
+ */
 export function schedulePreviewPlayerWarmup(replayId: string | null): () => void {
+  if (!replayId) {
+    return () => {};
+  }
   if (warmupStatus === "idle" || warmupStatus === "error") {
     setWarmupStatus("scheduled");
   }
   return scheduleIdleTask(() => {
-    const warmup = replayId ? warmPreviewPlayerForReplay(replayId) : warmPreviewPlayerRuntime();
-    void warmup.catch((error: unknown) => {
+    void warmPreviewPlayerForReplay(replayId).catch((error: unknown) => {
       console.debug("Preview player warmup failed:", error);
     });
   });
@@ -96,12 +87,13 @@ async function warmPreviewPlayerRuntime(): Promise<void> {
   if (!runtimeWarmup) {
     setWarmupStatus("warming-runtime");
     runtimeWarmup = (async () => {
-      await import("./EventClipPlayer");
-      const playerModule = (await import("@rlrml/player")) as unknown as PlayerWarmupModule;
+      const [, playerModule] = await Promise.all([
+        import("./EventClipPlayer"),
+        import("@rlrml/player") as unknown as Promise<PlayerWarmupModule>,
+      ]);
 
       playerModule.setPlayerAssetBase?.(PLAYER_ASSET_BASE);
       prefetchPreviewPlayerAssets(playerModule);
-      await playerModule.ensureBindingsReady?.();
       setWarmupStatus("runtime-ready");
     })();
     runtimeWarmup.catch(() => {
@@ -120,108 +112,16 @@ async function warmPreviewReplay(replayId: string): Promise<void> {
   const pending = (async () => {
     setWarmupStatus("warming-player");
     const { preloadReplay } = await import("./replayModel");
-    const loadedReplay = await preloadReplay(replayId);
-    await warmPreviewRenderer(loadedReplay);
+    await preloadReplay(replayId);
     setWarmupStatus("ready");
   })();
   replayWarmupCache.set(replayId, pending);
   pending.catch(() => {
-    replayWarmupCache.delete(replayId);
+    if (replayWarmupCache.get(replayId) === pending) {
+      replayWarmupCache.delete(replayId);
+    }
   });
   return pending;
-}
-
-async function warmPreviewRenderer(loadedReplay: unknown): Promise<void> {
-  if (typeof document === "undefined") {
-    return;
-  }
-  const playerModule = (await import("@rlrml/player")) as unknown as PlayerWarmupModule;
-  if (!playerModule.createPlayerFromParsed) {
-    return;
-  }
-
-  const container = document.createElement("div");
-  warmedPlayerContainer?.remove();
-  warmedPlayerContainer = container;
-  container.className = "event-clip-player-warmup";
-  Object.assign(container.style, {
-    position: "fixed",
-    left: "-10000px",
-    top: "0",
-    width: "320px",
-    height: "180px",
-    opacity: "0",
-    pointerEvents: "none",
-  });
-  document.body.appendChild(container);
-
-  const player = playerModule.createPlayerFromParsed(container, loadedReplay, {
-    assetBase: PLAYER_ASSET_BASE,
-    initialCameraViewMode: "free",
-    initialPlaybackRate: 1,
-    autoplay: false,
-    initialBallCamEnabled: true,
-    initialCameraDistanceScale: 1,
-    initialSkipKickoffsEnabled: false,
-    initialSkipPostGoalTransitionsEnabled: false,
-    environment: false,
-    plugins: previewPlayerPlugins(playerModule),
-  });
-
-  try {
-    player.setFreeCameraPreset?.("side");
-    await withTimeout(player.ready ?? Promise.resolve(), 12000);
-    player.render?.();
-    player.pause?.();
-  } finally {
-    player.destroy?.();
-    if (warmedPlayerContainer === container) {
-      warmedPlayerContainer = null;
-    }
-    container.remove();
-  }
-}
-
-function previewPlayerPlugins(playerModule: PlayerWarmupModule): unknown[] {
-  const plugins: unknown[] = [];
-  const boostPads = playerModule.createBoostPadsPlugin?.();
-  if (boostPads) {
-    plugins.push(boostPads);
-  }
-  const nameTags = playerModule.createNameTagPlugin?.();
-  if (nameTags) {
-    plugins.push(nameTags);
-  }
-  const overlay =
-    playerModule.createBallchasingOverlayPlugin &&
-    playerModule.fromReplayPlayerPlugin?.(
-      playerModule.createBallchasingOverlayPlugin({
-        showFloatingNames: false,
-        showFloatingBoostBars: true,
-        showTeamBoostHud: false,
-      }),
-    );
-  if (overlay) {
-    plugins.push(overlay);
-  }
-  return plugins;
-}
-
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  let timeoutId: number | null = null;
-  const timeout = new Promise<never>((_, reject) => {
-    timeoutId = window.setTimeout(
-      () => reject(new Error("Timed out warming preview player renderer.")),
-      timeoutMs,
-    );
-  });
-  try {
-    return await Promise.race([promise, timeout]);
-  } finally {
-    if (timeoutId != null) {
-      window.clearTimeout(timeoutId);
-    }
-  }
 }
 
 function prefetchPreviewPlayerAssets(playerModule: PlayerWarmupModule): void {
