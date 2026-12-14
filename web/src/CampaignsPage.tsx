@@ -24,12 +24,14 @@ function campaignPlayerUrl(campaignId: string): string {
   return `/subtr-actor/?${params.toString()}`;
 }
 
+const createdAtFormatter = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+});
+
 function formatCreatedAt(value: string): string {
-  return new Intl.DateTimeFormat(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  }).format(new Date(value));
+  return createdAtFormatter.format(new Date(value));
 }
 
 function ProgressBar({ done, total, label }: { done: number; total: number; label: string }) {

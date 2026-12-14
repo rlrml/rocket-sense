@@ -365,15 +365,19 @@ export function ReplayListPage() {
     nextOffset,
     onGoToOffset: goToOffset,
   };
-  const activeFilterChips = replayFilterChips(searchParams);
-  const mapOptions = mapOptionChoices(filters.map, [
-    ...filterOptions.maps,
-    ...mapOptionsFromReplays(replays),
-  ]);
-  const seasonOptions = seasonOptionChoices(filters.season, [
-    ...filterOptions.seasons,
-    ...seasonOptionsFromReplays(replays),
-  ]);
+  const activeFilterChips = useMemo(() => replayFilterChips(searchParams), [searchParams]);
+  const mapOptions = useMemo(
+    () => mapOptionChoices(filters.map, [...filterOptions.maps, ...mapOptionsFromReplays(replays)]),
+    [filterOptions.maps, filters.map, replays],
+  );
+  const seasonOptions = useMemo(
+    () =>
+      seasonOptionChoices(filters.season, [
+        ...filterOptions.seasons,
+        ...seasonOptionsFromReplays(replays),
+      ]),
+    [filterOptions.seasons, filters.season, replays],
+  );
   const replayOrder = replayOrderFromParams(searchParams);
   const activeGroupId = searchParams.get("group");
   const activeScope = searchScopes.find((scope) => scope.id === searchScope) ?? searchScopes[0];

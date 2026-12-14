@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { playerProfilePath } from "../playerIdentity";
 import type { MechanicEventResponse, ReplayPlayer } from "../types";
 import { SegmentedBar, StatPlayerLabel, statPlayerRank } from "./shared";
@@ -73,8 +74,17 @@ interface MechanicLeaderboard {
   players: MechanicPlayerCount[];
 }
 
+const mechanicEventTypeSet = new Set(mechanicEventTypes);
+
 export function MechanicsDetail({ events, players, scope = "replay" }: MechanicsDetailProps) {
-  const mechanicEvents = events.filter((event) => mechanicEventTypes.includes(event.event_type));
+  const mechanicEvents = useMemo(
+    () => events.filter((event) => mechanicEventTypeSet.has(event.event_type)),
+    [events],
+  );
+  const groupLeaderboards = useMemo(
+    () => (scope === "group" ? mechanicLeaderboards(mechanicEvents, players) : null),
+    [mechanicEvents, players, scope],
+  );
 
   if (!mechanicEvents.length) {
     return (
@@ -84,12 +94,9 @@ export function MechanicsDetail({ events, players, scope = "replay" }: Mechanics
     );
   }
 
-  if (scope === "group") {
+  if (scope === "group" && groupLeaderboards) {
     return (
-      <MechanicLeaderboards
-        mechanics={mechanicLeaderboards(mechanicEvents, players)}
-        totalEvents={mechanicEvents.length}
-      />
+      <MechanicLeaderboards mechanics={groupLeaderboards} totalEvents={mechanicEvents.length} />
     );
   }
 

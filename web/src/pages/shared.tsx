@@ -1574,24 +1574,28 @@ export function formatGameDuration(summary: {
   return `${formatDuration(active_seconds)} (${formatDuration(duration_seconds)})`;
 }
 
+const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+});
+
+const shortDateFormatter = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+});
+
 export function formatDate(value: string | null): string {
   if (!value) return "Unknown";
-  return new Intl.DateTimeFormat(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  }).format(new Date(value));
+  return dateTimeFormatter.format(new Date(value));
 }
 
 export function formatShortDate(value: string | null): string {
   if (!value) return "Unknown";
-  return new Intl.DateTimeFormat(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  }).format(new Date(value));
+  return shortDateFormatter.format(new Date(value));
 }
 
 export function formatSeconds(value: number | null): string {

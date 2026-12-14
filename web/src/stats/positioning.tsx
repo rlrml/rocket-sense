@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useMemo } from "react";
 import type {
   MechanicEventResponse,
   PositioningCohortSummary,
@@ -107,9 +107,13 @@ export function PositioningDetail({
   // Single game and replay group both fold raw span events into one row per
   // player; the group variant just spans every replay (summaries dedupe by
   // player key). Both render through the shared view below.
-  const summaries = applyReplayPositioningSummaries(
-    playerPositioningSummaries(players, events),
-    positioningSummaries,
+  const summaries = useMemo(
+    () =>
+      applyReplayPositioningSummaries(
+        playerPositioningSummaries(players, events),
+        positioningSummaries,
+      ),
+    [events, players, positioningSummaries],
   );
   // A player can appear on either team across a group's replays, so their
   // aggregated `team` is null and team-relative colouring would collapse every

@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import type { MechanicEventResponse, ReplayPlayer } from "../types";
 
 export const rotationEventTypes = [
@@ -44,11 +45,22 @@ const rotationRoles: RotationRole[] = [
   "unknown",
 ];
 
+const rotationEventTypeSet = new Set(rotationEventTypes);
+
 export function RotationDetail({ events, players, scope = "replay" }: RotationDetailProps) {
-  const rotationEvents = events.filter((event) => rotationEventTypes.includes(event.event_type));
-  const playerRows = playerRotationRows(players, rotationEvents);
-  const roleRows = rotationRoleRows(players, rotationEvents);
-  const totalSeconds = sumBy(playerRows, (row) => row.seconds);
+  const rotationEvents = useMemo(
+    () => events.filter((event) => rotationEventTypeSet.has(event.event_type)),
+    [events],
+  );
+  const playerRows = useMemo(
+    () => playerRotationRows(players, rotationEvents),
+    [players, rotationEvents],
+  );
+  const roleRows = useMemo(
+    () => rotationRoleRows(players, rotationEvents),
+    [players, rotationEvents],
+  );
+  const totalSeconds = useMemo(() => sumBy(playerRows, (row) => row.seconds), [playerRows]);
 
   if (!rotationEvents.length) {
     return (

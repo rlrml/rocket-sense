@@ -140,6 +140,8 @@ type BoostLevelDistributionRow = {
 };
 
 const boostPadLocations = createBoostPadLocations();
+const bigBoostPadLocations = boostPadLocations.filter((pad) => pad.size === "big");
+const smallBoostPadLocations = boostPadLocations.filter((pad) => pad.size === "small");
 
 type BoostComparisonMode = "players" | "teams";
 
@@ -171,9 +173,21 @@ export function BoostDetail({
   const tracks = useBoostTracks(isGroup ? undefined : replayId);
   const groupTotals = useGroupBoostTotals(isGroup ? groupId : undefined);
 
-  const boostEvents = events.filter((event) => event.event_type.includes("boost"));
-  const pickupEvents = boostEvents.filter((event) => event.event_type.startsWith("boost_pickup"));
-  const respawnEvents = boostEvents.filter((event) => event.event_type === "boost_respawn");
+  const { boostEvents, pickupEvents, respawnEvents } = useMemo(() => {
+    const boost: MechanicEventResponse[] = [];
+    const pickups: MechanicEventResponse[] = [];
+    const respawns: MechanicEventResponse[] = [];
+    for (const event of events) {
+      if (!event.event_type.includes("boost")) continue;
+      boost.push(event);
+      if (event.event_type.startsWith("boost_pickup")) {
+        pickups.push(event);
+      } else if (event.event_type === "boost_respawn") {
+        respawns.push(event);
+      }
+    }
+    return { boostEvents: boost, pickupEvents: pickups, respawnEvents: respawns };
+  }, [events]);
   const stateSamples = useMemo(() => boostAmountSamplesFromTracks(tracks), [tracks]);
   const trackTotals = useMemo(() => cumulativeTrackTotals(tracks), [tracks]);
   const groupTotalsByKey = useMemo(
@@ -203,15 +217,23 @@ export function BoostDetail({
       groupDurationSeconds,
     ],
   );
-  const pickupMapPoints = boostPickupMapPoints(players, pickupEvents);
-  const chartDuration = isGroup
-    ? Math.max(1, groupDurationSeconds)
-    : (durationSeconds ??
-      Math.max(
-        60,
-        ...stateSamples.map((sample) => sample.time),
-        ...boostEvents.map((event) => event.event_time ?? 0),
-      ));
+  const pickupMapPoints = useMemo(
+    () => boostPickupMapPoints(players, pickupEvents),
+    [players, pickupEvents],
+  );
+  const chartDuration = useMemo(() => {
+    if (isGroup) return Math.max(1, groupDurationSeconds);
+    if (durationSeconds != null) return durationSeconds;
+    let maxTime = 60;
+    for (const sample of stateSamples) {
+      if (sample.time > maxTime) maxTime = sample.time;
+    }
+    for (const event of boostEvents) {
+      const eventTime = event.event_time ?? 0;
+      if (eventTime > maxTime) maxTime = eventTime;
+    }
+    return maxTime;
+  }, [boostEvents, durationSeconds, groupDurationSeconds, isGroup, stateSamples]);
   const playerLevelRows = useMemo(
     () =>
       isGroup
@@ -854,6 +876,11 @@ function boostSummaryHasData(summary: BoostPlayerSummary): boolean {
   );
 }
 
+const TEAM_BOOST_CHART_MARGIN = { top: 12, right: 10, bottom: 12, left: -18 };
+const TEAM_BOOST_AXIS_TICK = { fill: "#617181", fontSize: 12 };
+const TEAM_BOOST_AXIS_LINE = { stroke: "#9aa8b8" };
+const TEAM_BOOST_DEFAULT_DOMAIN: [string, string] = ["dataMin", "dataMax"];
+
 function TeamBoostStackedLineChart({
   comparisonMode,
   samples,
@@ -865,56 +892,74 @@ function TeamBoostStackedLineChart({
   players: ReplayPlayer[];
   durationSeconds: number;
 }) {
-  const timeSeries = teamBoostContributionsOverTime(samples, players, durationSeconds);
   const [zoomDomain, setZoomDomain] = useState<[number, number] | null>(null);
   const [selectionRange, setSelectionRange] = useState<{ start: number; end: number } | null>(null);
-  const maxTotal = Math.max(
-    100,
-    ...timeSeries.map(
-      (point) => teamContributionTotal(point.blue) + teamContributionTotal(point.orange),
-    ),
-  );
-  const yMax = Math.ceil(maxTotal / 25) * 25;
-  const blueSeries = teamBoostAreaSeries(timeSeries, players, 0, durationSeconds);
-  const orangeSeries = teamBoostAreaSeries(timeSeries, players, 1, durationSeconds);
-  const chartData = blueSeries.data.map((row, index) => {
-    const mergedRow = { ...row };
-    const orangeRow = orangeSeries.data[index] ?? {};
-    for (const [key, value] of Object.entries(orangeRow)) {
-      if (key !== "time" && typeof value === "number") {
-        mergedRow[key] = value;
-      }
+
+  const { chartData, yMax, yTicks, stackedPlayers } = useMemo(() => {
+    const timeSeries = teamBoostContributionsOverTime(samples, players, durationSeconds);
+    let maxTotal = 100;
+    for (const point of timeSeries) {
+      const total = teamContributionTotal(point.blue) + teamContributionTotal(point.orange);
+      if (total > maxTotal) maxTotal = total;
     }
-    const blueTotal = teamContributionTotal(timeSeries[index]?.blue ?? []);
-    const orangeTotal = teamContributionTotal(timeSeries[index]?.orange ?? []);
-    mergedRow.blue_total = blueTotal;
-    mergedRow.orange_total = orangeTotal;
-    mergedRow.all_total = blueTotal + orangeTotal;
-    return mergedRow;
-  });
-  const stackedPlayers = [...blueSeries.players, ...orangeSeries.players];
-  const stackedSeries =
-    comparisonMode === "players"
-      ? stackedPlayers
-      : [
-          {
-            key: "team:0",
-            dataKey: "blue_total",
-            name: "Blue team",
-            playerIndex: 0,
-            team: "blue" as const,
-            color: chartPalette.teamBlue[0],
-          },
-          {
-            key: "team:1",
-            dataKey: "orange_total",
-            name: "Orange team",
-            playerIndex: 1,
-            team: "orange" as const,
-            color: chartPalette.teamOrange[0],
-          },
-        ];
-  const stackedDataKeys = stackedSeries.map((series) => series.dataKey);
+    const computedYMax = Math.ceil(maxTotal / 25) * 25;
+    const blueSeries = teamBoostAreaSeries(timeSeries, players, 0, durationSeconds);
+    const orangeSeries = teamBoostAreaSeries(timeSeries, players, 1, durationSeconds);
+    const data = blueSeries.data.map((row, index) => {
+      const mergedRow: Record<string, number | string> = { ...row };
+      const orangeRow = orangeSeries.data[index] ?? {};
+      for (const [key, value] of Object.entries(orangeRow)) {
+        if (key !== "time" && typeof value === "number") {
+          mergedRow[key] = value;
+        }
+      }
+      const blueTotal = teamContributionTotal(timeSeries[index]?.blue ?? []);
+      const orangeTotal = teamContributionTotal(timeSeries[index]?.orange ?? []);
+      mergedRow.blue_total = blueTotal;
+      mergedRow.orange_total = orangeTotal;
+      mergedRow.all_total = blueTotal + orangeTotal;
+      return mergedRow;
+    });
+    const ticks = [0, 50, 100, computedYMax].filter(
+      (value, index, values) => value <= computedYMax && values.indexOf(value) === index,
+    );
+    return {
+      chartData: data,
+      yMax: computedYMax,
+      yTicks: ticks,
+      stackedPlayers: [...blueSeries.players, ...orangeSeries.players],
+    };
+  }, [durationSeconds, players, samples]);
+
+  const stackedSeries = useMemo(
+    () =>
+      comparisonMode === "players"
+        ? stackedPlayers
+        : [
+            {
+              key: "team:0",
+              dataKey: "blue_total",
+              name: "Blue team",
+              playerIndex: 0,
+              team: "blue" as const,
+              color: chartPalette.teamBlue[0],
+            },
+            {
+              key: "team:1",
+              dataKey: "orange_total",
+              name: "Orange team",
+              playerIndex: 1,
+              team: "orange" as const,
+              color: chartPalette.teamOrange[0],
+            },
+          ],
+    [comparisonMode, stackedPlayers],
+  );
+  const stackedDataKeys = useMemo(
+    () => stackedSeries.map((series) => series.dataKey),
+    [stackedSeries],
+  );
+  const yDomain = useMemo<[number, number]>(() => [0, yMax], [yMax]);
   const selectionStart = selectionRange ? Math.min(selectionRange.start, selectionRange.end) : null;
   const selectionEnd = selectionRange ? Math.max(selectionRange.start, selectionRange.end) : null;
 
@@ -955,7 +1000,7 @@ function TeamBoostStackedLineChart({
       <ResponsiveContainer width="100%" height={320}>
         <AreaChart
           data={chartData}
-          margin={{ top: 12, right: 10, bottom: 12, left: -18 }}
+          margin={TEAM_BOOST_CHART_MARGIN}
           onMouseDown={handleZoomStart}
           onMouseMove={handleZoomMove}
           onMouseUp={handleZoomEnd}
@@ -966,23 +1011,21 @@ function TeamBoostStackedLineChart({
           <XAxis
             allowDataOverflow
             dataKey="time"
-            domain={zoomDomain ?? ["dataMin", "dataMax"]}
+            domain={zoomDomain ?? TEAM_BOOST_DEFAULT_DOMAIN}
             minTickGap={48}
-            tick={{ fill: chartPalette.muted, fontSize: 12 }}
+            tick={TEAM_BOOST_AXIS_TICK}
             tickFormatter={(value) => formatSeconds(typeof value === "number" ? value : null)}
             tickLine={false}
             type="number"
-            axisLine={{ stroke: chartPalette.axis }}
+            axisLine={TEAM_BOOST_AXIS_LINE}
           />
           <YAxis
-            domain={[0, yMax]}
-            ticks={[0, 50, 100, yMax].filter(
-              (value, index, values) => value <= yMax && values.indexOf(value) === index,
-            )}
-            tick={{ fill: chartPalette.muted, fontSize: 12 }}
+            domain={yDomain}
+            ticks={yTicks}
+            tick={TEAM_BOOST_AXIS_TICK}
             tickFormatter={(value) => formatBoost(typeof value === "number" ? value : null)}
             tickLine={false}
-            axisLine={{ stroke: chartPalette.axis }}
+            axisLine={TEAM_BOOST_AXIS_LINE}
           />
           <Tooltip
             content={(props: BoostTimelineTooltipProps) => (
@@ -2681,11 +2724,10 @@ function cumulativeTrackTotals(tracks: BoostTrack[]): Map<string, number> {
 
 // Time-weighted mean boost amount over the tracked window. The change-point
 // samples are irregularly spaced, so weight each by the time it holds.
-function timeWeightedBoostAverage(
-  samples: BoostStateSample[],
+function timeWeightedBoostAverageSorted(
+  sorted: BoostStateSample[],
   durationSeconds: number,
 ): number | null {
-  const sorted = samples.slice().sort((left, right) => left.time - right.time);
   let weightedSum = 0;
   let trackedSeconds = 0;
   for (let index = 0; index < sorted.length; index += 1) {
@@ -2708,24 +2750,6 @@ function sumPickupAmounts(events: MechanicEventResponse[], field: string): numbe
 
 function isStealPickup(event: MechanicEventResponse): boolean {
   return event.payload.is_steal === true;
-}
-
-function bigPadZoneCounts(
-  events: MechanicEventResponse[],
-  player: ReplayPlayer,
-): Record<BigPadZone, number> {
-  const counts: Record<BigPadZone, number> = {
-    offensive: 0,
-    neutral: 0,
-    defensive: 0,
-  };
-
-  for (const event of events) {
-    const zone = bigPadZone(event, player);
-    if (zone) counts[zone] += 1;
-  }
-
-  return counts;
 }
 
 function bigPadZone(event: MechanicEventResponse, player: ReplayPlayer): BigPadZone | null {
@@ -2751,19 +2775,6 @@ function bigPadZoneForPad(team: number | null, pad: BoostPadLocation): BigPadZon
 
   const isOpponentSide = team === 0 ? pad.y > 0 : pad.y < 0;
   return isOpponentSide ? "offensive" : "defensive";
-}
-
-function smallPadHalfCounts(
-  events: MechanicEventResponse[],
-  player: ReplayPlayer,
-): Record<"offensive" | "defensive", number> {
-  const counts = { offensive: 0, defensive: 0 };
-  for (const event of events) {
-    if (boostPadSize(event) !== "small") continue;
-    const zone = smallPadHalf(event, player);
-    if (zone) counts[zone] += 1;
-  }
-  return counts;
 }
 
 function smallPadHalf(
@@ -2811,31 +2822,101 @@ type BoostEventFields = Pick<
   | "stolenOverfill"
 >;
 
+function groupEventsByPlayer(
+  players: ReplayPlayer[],
+  events: MechanicEventResponse[],
+): Map<string, MechanicEventResponse[]> {
+  const byPlatformId = new Map<string, string>();
+  const byName = new Map<string, string>();
+  for (const player of players) {
+    const key = playerKey(player);
+    if (player.platform && player.platform_player_id) {
+      const id = `${player.platform}:${player.platform_player_id}`;
+      if (!byPlatformId.has(id)) byPlatformId.set(id, key);
+    } else if (player.name && !byName.has(player.name)) {
+      byName.set(player.name, key);
+    }
+  }
+  const grouped = new Map<string, MechanicEventResponse[]>();
+  for (const event of events) {
+    const key =
+      (event.player_id ? byPlatformId.get(event.player_id) : undefined) ??
+      (event.player_name ? byName.get(event.player_name) : undefined);
+    if (!key) continue;
+    let list = grouped.get(key);
+    if (!list) {
+      list = [];
+      grouped.set(key, list);
+    }
+    list.push(event);
+  }
+  return grouped;
+}
+
 function boostEventFields(
   player: ReplayPlayer,
-  pickupEvents: MechanicEventResponse[],
-  respawnEvents: MechanicEventResponse[],
+  matchingPickups: MechanicEventResponse[],
+  matchingRespawns: MechanicEventResponse[],
 ): BoostEventFields {
-  const matchingPickups = pickupEvents.filter((event) => eventMatchesPlayer(event, player));
-  const matchingRespawns = respawnEvents.filter((event) => eventMatchesPlayer(event, player));
+  let collectedPads = 0;
+  let collectedBig = 0;
+  let collectedSmall = 0;
+  let stolen = 0;
+  let stolenBigBoost = 0;
+  let stolenBig = 0;
+  let stolenSmall = 0;
+  let stolenSmallBoost = 0;
+  let stolenCount = 0;
+  let bigPads = 0;
+  let bigPadsOffensive = 0;
+  let bigPadsNeutral = 0;
+  let bigPadsDefensive = 0;
+  let smallPads = 0;
+  let smallPadsOffensive = 0;
+  let smallPadsDefensive = 0;
+  let overfill = 0;
+  let stolenOverfill = 0;
 
-  const collectedPads = sumPickupAmounts(matchingPickups, "collected_amount");
-  const collectedBig = sumPickupAmounts(
-    matchingPickups.filter((event) => boostPadSize(event) === "big"),
-    "collected_amount",
-  );
-  const collectedSmall = sumPickupAmounts(
-    matchingPickups.filter((event) => boostPadSize(event) === "small"),
-    "collected_amount",
-  );
+  for (const event of matchingPickups) {
+    const collected = boostAmountToPercent(numericPayload(event.payload, "collected_amount")) ?? 0;
+    const overfillAmount =
+      boostAmountToPercent(numericPayload(event.payload, "overfill_amount")) ?? 0;
+    const padSize = boostPadSize(event);
+    const steal = isStealPickup(event);
+
+    collectedPads += collected;
+    overfill += overfillAmount;
+
+    if (padSize === "big") {
+      collectedBig += collected;
+      bigPads += 1;
+      const zone = bigPadZone(event, player);
+      if (zone === "offensive") bigPadsOffensive += 1;
+      else if (zone === "neutral") bigPadsNeutral += 1;
+      else if (zone === "defensive") bigPadsDefensive += 1;
+    } else if (padSize === "small") {
+      collectedSmall += collected;
+      smallPads += 1;
+      const half = smallPadHalf(event, player);
+      if (half === "offensive") smallPadsOffensive += 1;
+      else if (half === "defensive") smallPadsDefensive += 1;
+    }
+
+    if (steal) {
+      stolen += collected;
+      stolenCount += 1;
+      stolenOverfill += overfillAmount;
+      if (padSize === "big") {
+        stolenBig += 1;
+        stolenBigBoost += collected;
+      } else if (padSize === "small") {
+        stolenSmall += 1;
+        stolenSmallBoost += collected;
+      }
+    }
+  }
+
   const collectedGrant = sumPickupAmounts(matchingRespawns, "boost_granted");
-
-  const stealPickups = matchingPickups.filter(isStealPickup);
-  const stolenBigPickups = stealPickups.filter((event) => boostPadSize(event) === "big");
-  const stolenSmallPickups = stealPickups.filter((event) => boostPadSize(event) === "small");
-
-  const bigPadZones = bigPadZoneCounts(matchingPickups, player);
-  const smallPadHalves = smallPadHalfCounts(matchingPickups, player);
 
   return {
     collected: collectedPads + collectedGrant,
@@ -2843,22 +2924,41 @@ function boostEventFields(
     collectedSmall,
     collectedGrant,
     collectedUnknown: Math.max(0, collectedPads - collectedBig - collectedSmall),
-    stolen: sumPickupAmounts(stealPickups, "collected_amount"),
-    stolenBigBoost: sumPickupAmounts(stolenBigPickups, "collected_amount"),
-    stolenBig: stolenBigPickups.length,
-    stolenSmall: stolenSmallPickups.length,
-    stolenSmallBoost: sumPickupAmounts(stolenSmallPickups, "collected_amount"),
-    stolenCount: stealPickups.length,
-    bigPads: matchingPickups.filter((event) => boostPadSize(event) === "big").length,
-    bigPadsOffensive: bigPadZones.offensive,
-    bigPadsNeutral: bigPadZones.neutral,
-    bigPadsDefensive: bigPadZones.defensive,
-    smallPads: matchingPickups.filter((event) => boostPadSize(event) === "small").length,
-    smallPadsOffensive: smallPadHalves.offensive,
-    smallPadsDefensive: smallPadHalves.defensive,
-    overfill: sumPickupAmounts(matchingPickups, "overfill_amount"),
-    stolenOverfill: sumPickupAmounts(stealPickups, "overfill_amount"),
+    stolen,
+    stolenBigBoost,
+    stolenBig,
+    stolenSmall,
+    stolenSmallBoost,
+    stolenCount,
+    bigPads,
+    bigPadsOffensive,
+    bigPadsNeutral,
+    bigPadsDefensive,
+    smallPads,
+    smallPadsOffensive,
+    smallPadsDefensive,
+    overfill,
+    stolenOverfill,
   };
+}
+
+function groupSortedStateSamplesByPlayer(
+  stateSamples: BoostStateSample[],
+): Map<string, BoostStateSample[]> {
+  const byPlayer = new Map<string, BoostStateSample[]>();
+  for (const sample of stateSamples) {
+    if (!sample.playerId) continue;
+    let list = byPlayer.get(sample.playerId);
+    if (!list) {
+      list = [];
+      byPlayer.set(sample.playerId, list);
+    }
+    list.push(sample);
+  }
+  for (const list of byPlayer.values()) {
+    list.sort((left, right) => left.time - right.time);
+  }
+  return byPlayer;
 }
 
 function boostPlayerSummaries(
@@ -2868,15 +2968,26 @@ function boostPlayerSummaries(
   respawnEvents: MechanicEventResponse[],
   trackTotals: Map<string, number>,
 ): BoostPlayerSummary[] {
-  const durationSeconds = Math.max(1, ...stateSamples.map((sample) => sample.time));
+  let durationSeconds = 1;
+  for (const sample of stateSamples) {
+    if (sample.time > durationSeconds) durationSeconds = sample.time;
+  }
+  const samplesByPlayer = groupSortedStateSamplesByPlayer(stateSamples);
+  const pickupsByPlayer = groupEventsByPlayer(players, pickupEvents);
+  const respawnsByPlayer = groupEventsByPlayer(players, respawnEvents);
+
   return players.map((player) => {
     const key = playerKey(player);
-    const matchingSamples = stateSamples.filter((sample) => sample.playerId === key);
-    const eventFields = boostEventFields(player, pickupEvents, respawnEvents);
+    const matchingSamples = samplesByPlayer.get(key) ?? [];
+    const eventFields = boostEventFields(
+      player,
+      pickupsByPlayer.get(key) ?? [],
+      respawnsByPlayer.get(key) ?? [],
+    );
 
     const used = trackTotals.get(`${key}:boost_used`) ?? 0;
     const usedWhileSupersonic = trackTotals.get(`${key}:boost_used_supersonic`) ?? 0;
-    const bandDurations = boostBandDurations(matchingSamples, durationSeconds);
+    const bandDurations = boostBandDurationsSorted(matchingSamples, durationSeconds);
 
     return {
       key,
@@ -2885,7 +2996,7 @@ function boostPlayerSummaries(
       platformPlayerId: player.platform_player_id,
       rank: statPlayerRank(player),
       team: player.team,
-      average: timeWeightedBoostAverage(matchingSamples, durationSeconds),
+      average: timeWeightedBoostAverageSorted(matchingSamples, durationSeconds),
       bpm: perMinute(used, durationSeconds),
       bcpm: perMinute(eventFields.collected, durationSeconds),
       ...eventFields,
@@ -2907,9 +3018,16 @@ function groupBoostPlayerSummaries(
   totalsByKey: Map<string, GroupBoostTotal>,
   durationSeconds: number,
 ): BoostPlayerSummary[] {
+  const pickupsByPlayer = groupEventsByPlayer(players, pickupEvents);
+  const respawnsByPlayer = groupEventsByPlayer(players, respawnEvents);
+
   return players.map((player) => {
     const key = playerKey(player);
-    const eventFields = boostEventFields(player, pickupEvents, respawnEvents);
+    const eventFields = boostEventFields(
+      player,
+      pickupsByPlayer.get(key) ?? [],
+      respawnsByPlayer.get(key) ?? [],
+    );
     const totals = totalsByKey.get(key);
 
     const used = totals?.boost_used ?? 0;
@@ -3077,14 +3195,27 @@ function boostPickupMapPoints(
   pickupEvents: MechanicEventResponse[],
 ): BoostPickupMapPoint[] {
   const aggregates = new Map<string, BoostPickupMapPoint>();
+  const playerByPlatformId = new Map<string, ReplayPlayer>();
+  const playerByName = new Map<string, ReplayPlayer>();
+  for (const player of players) {
+    if (player.platform && player.platform_player_id) {
+      const id = `${player.platform}:${player.platform_player_id}`;
+      if (!playerByPlatformId.has(id)) playerByPlatformId.set(id, player);
+    } else if (player.name && !playerByName.has(player.name)) {
+      playerByName.set(player.name, player);
+    }
+  }
 
   const addEvent = (event: MechanicEventResponse, stealKind: "big" | "small" | null) => {
     const position = eventPosition(event);
-    const player = players.find((candidate) => eventMatchesPlayer(event, candidate));
+    const player =
+      (event.player_id ? playerByPlatformId.get(event.player_id) : undefined) ??
+      (event.player_name ? playerByName.get(event.player_name) : undefined);
     if (position == null || player == null) return;
     const pad = nearestBoostPad(position, boostPadSize(event));
     if (pad == null) return;
-    const key = `${playerKey(player)}:${pad.id}`;
+    const pKey = playerKey(player);
+    const key = `${pKey}:${pad.id}`;
     const existing = aggregates.get(key);
 
     if (existing) {
@@ -3097,7 +3228,7 @@ function boostPickupMapPoints(
 
     aggregates.set(key, {
       key,
-      playerKey: playerKey(player),
+      playerKey: pKey,
       playerName: player.name || player.platform_player_id || "Unknown",
       team: player.team,
       padId: pad.id,
@@ -3134,13 +3265,23 @@ function nearestBoostPad(
   size: "big" | "small" | null,
 ): BoostPadLocation | null {
   const candidates =
-    size == null ? boostPadLocations : boostPadLocations.filter((pad) => pad.size === size);
-  return candidates.reduce<BoostPadLocation | null>((nearest, pad) => {
-    const distance = Math.hypot(position.x - pad.x, position.y - pad.y);
-    if (nearest == null) return pad;
-    const nearestDistance = Math.hypot(position.x - nearest.x, position.y - nearest.y);
-    return distance < nearestDistance ? pad : nearest;
-  }, null);
+    size === "big"
+      ? bigBoostPadLocations
+      : size === "small"
+        ? smallBoostPadLocations
+        : boostPadLocations;
+  let nearest: BoostPadLocation | null = null;
+  let nearestDistSq = Infinity;
+  for (const pad of candidates) {
+    const dx = position.x - pad.x;
+    const dy = position.y - pad.y;
+    const distSq = dx * dx + dy * dy;
+    if (distSq < nearestDistSq) {
+      nearestDistSq = distSq;
+      nearest = pad;
+    }
+  }
+  return nearest;
 }
 
 function createBoostPadLocations(): BoostPadLocation[] {
@@ -3221,68 +3362,48 @@ function teamBoostContributionsOverTime(
   players: ReplayPlayer[],
   durationSeconds: number,
 ) {
+  const bluePlayers: Array<{ key: string; team: number | null; playerIndex: number }> = [];
+  const orangePlayers: Array<{ key: string; team: number | null; playerIndex: number }> = [];
+  for (let index = 0; index < players.length; index += 1) {
+    const player = players[index];
+    const row = { key: playerKey(player), team: player.team, playerIndex: index };
+    if (player.team === 0) bluePlayers.push(row);
+    else if (player.team === 1) orangePlayers.push(row);
+  }
   const teamSizes = {
-    blue: Math.max(1, players.filter((player) => player.team === 0).length),
-    orange: Math.max(1, players.filter((player) => player.team === 1).length),
+    blue: Math.max(1, bluePlayers.length),
+    orange: Math.max(1, orangePlayers.length),
   };
-  const playerRows = players.map((player, index) => ({
-    key: playerKey(player),
-    team: player.team,
-    playerIndex: index,
-  }));
-  const sortedSamples = samples
-    .slice()
-    .sort((left, right) => left.time - right.time)
-    .map((sample) => ({
-      ...sample,
-      playerKey: sample.playerId,
-    }));
+  const sortedSamples = samples.slice().sort((left, right) => left.time - right.time);
   let sampleIndex = 0;
   const latestByPlayer = new Map<string, number>();
-  const points = [
-    {
-      time: 0,
-      blue: playerRows
-        .filter((player) => player.team === 0)
-        .map((player) => playerBoostContribution(player, latestByPlayer, teamSizes.blue)),
-      orange: playerRows
-        .filter((player) => player.team === 1)
-        .map((player) => playerBoostContribution(player, latestByPlayer, teamSizes.orange)),
-    },
-  ];
+  const snapshot = (time: number) => ({
+    time,
+    blue: bluePlayers.map((player) =>
+      playerBoostContribution(player, latestByPlayer, teamSizes.blue),
+    ),
+    orange: orangePlayers.map((player) =>
+      playerBoostContribution(player, latestByPlayer, teamSizes.orange),
+    ),
+  });
+  const points = [snapshot(0)];
 
   while (sampleIndex < sortedSamples.length) {
     const time = sortedSamples[sampleIndex].time;
     while (sampleIndex < sortedSamples.length && sortedSamples[sampleIndex].time === time) {
       const sample = sortedSamples[sampleIndex];
-      if (sample.playerKey != null) {
-        latestByPlayer.set(sample.playerKey, sample.amount);
+      if (sample.playerId != null) {
+        latestByPlayer.set(sample.playerId, sample.amount);
       }
       sampleIndex += 1;
     }
 
-    points.push({
-      time,
-      blue: playerRows
-        .filter((player) => player.team === 0)
-        .map((player) => playerBoostContribution(player, latestByPlayer, teamSizes.blue)),
-      orange: playerRows
-        .filter((player) => player.team === 1)
-        .map((player) => playerBoostContribution(player, latestByPlayer, teamSizes.orange)),
-    });
+    points.push(snapshot(time));
   }
 
   const lastTime = points.at(-1)?.time ?? 0;
   if (durationSeconds > lastTime) {
-    points.push({
-      time: durationSeconds,
-      blue: playerRows
-        .filter((player) => player.team === 0)
-        .map((player) => playerBoostContribution(player, latestByPlayer, teamSizes.blue)),
-      orange: playerRows
-        .filter((player) => player.team === 1)
-        .map((player) => playerBoostContribution(player, latestByPlayer, teamSizes.orange)),
-    });
+    points.push(snapshot(durationSeconds));
   }
 
   return points;
@@ -3365,12 +3486,10 @@ function boostLevelDistribution(
   players: ReplayPlayer[],
   durationSeconds: number,
 ) {
+  const samplesByPlayer = groupSortedStateSamplesByPlayer(samples);
   return players.map((player) => {
     const key = playerKey(player);
-    const matchingSamples = samples
-      .filter((sample) => sample.playerId === playerKey(player))
-      .slice()
-      .sort((left, right) => left.time - right.time);
+    const matchingSamples = samplesByPlayer.get(key) ?? [];
     const secondsByBand = new Map(boostLevelBands.map((band) => [band.id, 0]));
 
     for (let index = 0; index < matchingSamples.length; index += 1) {
@@ -3427,8 +3546,7 @@ function teamBoostLevelDistribution(rows: ReturnType<typeof boostLevelDistributi
   });
 }
 
-function boostBandDurations(samples: BoostStateSample[], durationSeconds: number) {
-  const sortedSamples = samples.slice().sort((left, right) => left.time - right.time);
+function boostBandDurationsSorted(sortedSamples: BoostStateSample[], durationSeconds: number) {
   const durations = {
     timeZeroBoost: 0,
     timeHundredBoost: 0,
@@ -3462,13 +3580,6 @@ function boostBandForAmount(amount: number) {
     boostLevelBands.find((band) => amount >= band.min && amount < band.max) ??
     boostLevelBands[boostLevelBands.length - 1]
   );
-}
-
-function eventMatchesPlayer(event: MechanicEventResponse, player: ReplayPlayer): boolean {
-  if (player.platform && player.platform_player_id) {
-    return event.player_id === `${player.platform}:${player.platform_player_id}`;
-  }
-  return Boolean(player.name && event.player_name === player.name);
 }
 
 function playerKey(player: ReplayPlayer): string {

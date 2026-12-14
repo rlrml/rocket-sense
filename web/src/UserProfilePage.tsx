@@ -16,21 +16,25 @@ import type {
 // which already supports the `uploader` filter.
 const RECENT_UPLOAD_LIMIT = 25;
 
+const joinDateFormatter = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "long",
+  day: "numeric",
+});
+
+const replayDateFormatter = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+});
+
 function formatJoinDate(value: string): string {
-  return new Intl.DateTimeFormat(undefined, {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  }).format(new Date(value));
+  return joinDateFormatter.format(new Date(value));
 }
 
 function formatReplayDate(value: string | null): string {
   if (!value) return "Date unknown";
-  return new Intl.DateTimeFormat(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  }).format(new Date(value));
+  return replayDateFormatter.format(new Date(value));
 }
 
 // Mirrors the replay-list playlist labeling so the profile reads consistently

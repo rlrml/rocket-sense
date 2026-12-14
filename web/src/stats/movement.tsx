@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useMemo } from "react";
 import type {
   MechanicEventResponse,
   MovementCohortSummary,
@@ -116,9 +116,13 @@ export function MovementDetail({
   subjectSubtitle?: string;
   movementSummaries?: ReplayPlayerMovementSummary[];
 }) {
-  const summaries = applyReplayMovementSummaries(
-    playerMovementSummaries(players, events, durationSeconds),
-    movementSummaries,
+  const summaries = useMemo(
+    () =>
+      applyReplayMovementSummaries(
+        playerMovementSummaries(players, events, durationSeconds),
+        movementSummaries,
+      ),
+    [durationSeconds, events, movementSummaries, players],
   );
 
   if (!summaries.some(hasMovementData)) {

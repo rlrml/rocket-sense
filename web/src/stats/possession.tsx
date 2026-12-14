@@ -100,17 +100,24 @@ export function PossessionDetail({
   const playerSpans = useMemo(() => playerPossessionSpans(events, spans), [events, spans]);
   const ballThirdSpans = useMemo(() => ballThirdSpansFromEvents(events, spans), [events, spans]);
   const ballHalfTotals = useMemo(() => ballHalfTotalsFromEvents(events), [events]);
-  const chartSpans = spans.length > 0 ? spans : playerPossessionTimelineSpans(playerSpans);
-  const chartDuration = Math.max(
-    1,
-    durationSeconds ?? 0,
-    60,
-    ...chartSpans.map((span) => span.end),
+  const chartSpans = useMemo(
+    () => (spans.length > 0 ? spans : playerPossessionTimelineSpans(playerSpans)),
+    [playerSpans, spans],
   );
-  const possessionTotals = possessionStateTotals(spans);
-  const ballThirdsTotals = ballThirdsStateTotals(ballThirdSpans);
+  const chartDuration = useMemo(() => {
+    let maxEnd = Math.max(1, durationSeconds ?? 0, 60);
+    for (const span of chartSpans) {
+      if (span.end > maxEnd) maxEnd = span.end;
+    }
+    return maxEnd;
+  }, [chartSpans, durationSeconds]);
+  const possessionTotals = useMemo(() => possessionStateTotals(spans), [spans]);
+  const ballThirdsTotals = useMemo(() => ballThirdsStateTotals(ballThirdSpans), [ballThirdSpans]);
   const totalTrackedSeconds = sumObjectValues(possessionTotals);
-  const playerTrackedSeconds = sumPlayerPossessionSeconds(playerSpans);
+  const playerTrackedSeconds = useMemo(
+    () => sumPlayerPossessionSeconds(playerSpans),
+    [playerSpans],
+  );
   const ballThirdsTrackedSeconds = sumObjectValues(ballThirdsTotals);
   const ballHalfTrackedSeconds = sumObjectValues(ballHalfTotals);
   const [comparisonMode, setComparisonMode] = useSearchParamState<PossessionComparisonMode>(
@@ -123,7 +130,10 @@ export function PossessionDetail({
     "leaderboard",
     GROUP_POSSESSION_VIEWS,
   );
-  const playerSummaries = playerPossessionSummaries(players, playerSpans);
+  const playerSummaries = useMemo(
+    () => playerPossessionSummaries(players, playerSpans),
+    [players, playerSpans],
+  );
   const {
     error: advancedError,
     loading: advancedLoading,
@@ -133,12 +143,9 @@ export function PossessionDetail({
     () => replayPossessionAdvancedSubjects(playerSummaries, players, advancedSummaries),
     [advancedSummaries, playerSummaries, players],
   );
-  const zoneSubjects = possessionZoneSubjects(
-    players,
-    spans,
-    playerSpans,
-    ballThirdSpans,
-    comparisonMode,
+  const zoneSubjects = useMemo(
+    () => possessionZoneSubjects(players, spans, playerSpans, ballThirdSpans, comparisonMode),
+    [ballThirdSpans, comparisonMode, playerSpans, players, spans],
   );
   const hasPlayerSpans = playerSummaries.some((summary) => summary.seconds > 0);
 
@@ -784,11 +791,12 @@ function PossessionZoneChart({
     );
   }
 
+  const total = zoneTotal(subjects, zone);
+
   return (
     <div className="possession-player-bars">
       {rows.map((subject) => {
         const seconds = subject.zoneSeconds[zone];
-        const total = zoneTotal(subjects, zone);
         const percent = percentage(seconds, total);
         return (
           <div className="possession-player-row" key={subject.key}>
@@ -1187,46 +1195,62 @@ function playerPossessionTimelineSpans(spans: PlayerPossessionSpan[]): Possessio
   });
 }
 
+function buildPlayerIdIndex(players: ReplayPlayer[]): Map<string, number> {
+  const indexById = new Map<string, number>();
+  for (let index = 0; index < players.length; index += 1) {
+    const player = players[index];
+    const candidates = [player.platform_player_id, playerKey(player, -1), player.name];
+    for (const candidate of candidates) {
+      if (candidate && !indexById.has(candidate)) {
+        indexById.set(candidate, index);
+      }
+    }
+  }
+  return indexById;
+}
+
 function playerPossessionSummaries(
   players: ReplayPlayer[],
   spans: PlayerPossessionSpan[],
 ): PlayerPossessionSummary[] {
-  const usedSpanKeys = new Set<string>();
-  const summaries = players.map((player, index) => {
-    const key = playerKey(player, index);
-    const playerSpans = spans.filter(
-      (span) => span.playerId != null && playerMatchesId(player, span.playerId),
-    );
-    for (const span of playerSpans) usedSpanKeys.add(span.key);
-    const seconds = playerSpans.reduce((total, span) => total + span.duration, 0);
-
-    return {
-      key,
-      name: player.name || player.platform_player_id || "Unknown",
-      platform: player.platform,
-      platformPlayerId: player.platform_player_id,
-      rank: statPlayerRank(player),
-      team: player.team,
-      seconds,
-      spans: playerSpans.length,
-      games: player.appearance_count ?? null,
-    };
-  });
+  const indexById = buildPlayerIdIndex(players);
+  const secondsByPlayer = new Float64Array(players.length);
+  const countByPlayer = new Uint32Array(players.length);
+  const unmatched: PlayerPossessionSummary[] = [];
 
   for (const span of spans) {
-    if (span.playerId == null || usedSpanKeys.has(span.key)) continue;
-    summaries.push({
-      key: `event:${span.playerId}`,
-      name: span.playerName || span.playerId,
-      platform: null,
-      platformPlayerId: null,
-      rank: null,
-      team: null,
-      seconds: span.duration,
-      spans: 1,
-      games: null,
-    });
+    if (span.playerId == null) continue;
+    const matchIndex = indexById.get(span.playerId);
+    if (matchIndex != null) {
+      secondsByPlayer[matchIndex] += span.duration;
+      countByPlayer[matchIndex] += 1;
+    } else {
+      unmatched.push({
+        key: `event:${span.playerId}`,
+        name: span.playerName || span.playerId,
+        platform: null,
+        platformPlayerId: null,
+        rank: null,
+        team: null,
+        seconds: span.duration,
+        spans: 1,
+        games: null,
+      });
+    }
   }
+
+  const summaries: PlayerPossessionSummary[] = players.map((player, index) => ({
+    key: playerKey(player, index),
+    name: player.name || player.platform_player_id || "Unknown",
+    platform: player.platform,
+    platformPlayerId: player.platform_player_id,
+    rank: statPlayerRank(player),
+    team: player.team,
+    seconds: secondsByPlayer[index],
+    spans: countByPlayer[index],
+    games: player.appearance_count ?? null,
+  }));
+  summaries.push(...unmatched);
 
   return summaries.sort((left, right) => {
     if (right.seconds !== left.seconds) return right.seconds - left.seconds;
@@ -1265,15 +1289,25 @@ function playerPossessionZoneSubjects(
     }),
   );
 
+  const indexById = buildPlayerIdIndex(players);
+  const thirdCount = ballThirdSpans.length;
+  // Both `spans` and `ballThirdSpans` are sorted by `start`. A monotonic cursor
+  // reduces the overlap join from O(S * T) to O(S + T).
+  let thirdCursor = 0;
+
   for (const span of spans) {
     if (span.playerId == null) continue;
-    const playerId = span.playerId;
-    const subject = subjects.find((_, index) => playerMatchesId(players[index], playerId));
-    if (!subject) continue;
+    const matchIndex = indexById.get(span.playerId);
+    if (matchIndex == null) continue;
+    const subject = subjects[matchIndex];
+    while (thirdCursor < thirdCount && ballThirdSpans[thirdCursor].end <= span.start) {
+      thirdCursor += 1;
+    }
     addSpanZoneSeconds(
       subject.zoneSeconds,
       span,
       ballThirdSpans,
+      thirdCursor,
       subject.team ?? span.team,
       span.startThird,
       span.endThird,
@@ -1298,11 +1332,17 @@ function teamPossessionZoneSubjects(
     zoneSeconds: emptyZoneSeconds(),
   }));
 
+  const thirdCount = ballThirdSpans.length;
+  let thirdCursor = 0;
+
   for (const span of spans) {
     const team = possessionStateTeam(span.state);
     if (team == null) continue;
     const subject = subjects[team];
-    addSpanZoneSeconds(subject.zoneSeconds, span, ballThirdSpans, team, null, null);
+    while (thirdCursor < thirdCount && ballThirdSpans[thirdCursor].end <= span.start) {
+      thirdCursor += 1;
+    }
+    addSpanZoneSeconds(subject.zoneSeconds, span, ballThirdSpans, thirdCursor, team, null, null);
   }
 
   return subjects;
@@ -1312,6 +1352,7 @@ function addSpanZoneSeconds(
   zoneSeconds: Record<PossessionZone, number>,
   span: Pick<PlayerPossessionSpan, "start" | "end" | "duration">,
   ballThirdSpans: BallThirdSpan[],
+  startIndex: number,
   team: number | null,
   fallbackStartThird: FieldThird | null,
   fallbackEndThird: FieldThird | null,
@@ -1320,7 +1361,9 @@ function addSpanZoneSeconds(
   let allocated = 0;
 
   if (wallDuration > 0) {
-    for (const thirdSpan of ballThirdSpans) {
+    for (let index = startIndex; index < ballThirdSpans.length; index += 1) {
+      const thirdSpan = ballThirdSpans[index];
+      if (thirdSpan.start >= span.end) break;
       const overlap = overlapSeconds(span, thirdSpan);
       if (overlap <= 0) continue;
       const zone = possessionZoneForTeam(thirdSpan.third, team);
@@ -1533,14 +1576,6 @@ function possessionZoneSubjectLabel(subject: PossessionZoneSubject) {
     showPlatformBadge: subject.showPlatformBadge,
     teamSubtitle: subject.showPlatformBadge ? teamLabel(subject.team) : "Team",
   });
-}
-
-function playerMatchesId(player: ReplayPlayer, playerId: string): boolean {
-  return (
-    player.platform_player_id === playerId ||
-    playerKey(player, -1) === playerId ||
-    player.name === playerId
-  );
 }
 
 function teamClass(team: number | null): string {
