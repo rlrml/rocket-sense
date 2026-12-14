@@ -264,9 +264,9 @@ dependencies = [
 
 [[package]]
 name = "boxcars"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7b6ddbb99cb94d8d3dba43bf6d44ff720d7eaf48ba6dde6831350f58904d024"
+checksum = "cc54cfe73e81c5bc9a3e2f00261ce5e92439c2690dfdeee2fc229fbf6dcc63d6"
 dependencies = [
  "bitter",
  "encoding_rs",
@@ -2502,7 +2502,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "subtr-actor"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "anyhow",
  "boxcars",
@@ -3191,7 +3191,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

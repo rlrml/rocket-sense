@@ -313,10 +313,10 @@
         "uv2nix": "uv2nix"
       },
       "locked": {
-        "lastModified": 1796819588,
-        "narHash": "sha256-+Yzo69DgWEIeVe8Yo/pNoroXUsHqMW5YCjUAN3eDHUk=",
-        "rev": "cb209aec48dea0fd2dcfdee97a6eb804832f84f4",
-        "revCount": 2371,
+        "lastModified": 1797244231,
+        "narHash": "sha256-DLC0qV0EJnyluDL9RV+r35kWw8qcmoQ66asjnT6mzyw=",
+        "rev": "2dd8c773841296f209828369082b5cc6d0c33bce",
+        "revCount": 2376,
         "type": "git",
         "url": "file:./vendor/subtr-actor"
       },

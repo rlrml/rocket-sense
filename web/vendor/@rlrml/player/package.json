@@ -1,6 +1,6 @@
 {
   "name": "@rlrml/player",
-  "version": "3.1.1",
+  "version": "3.1.2",
   "description": "High-fidelity replay player library for subtr-actor Rocket League replay workflows",
   "type": "module",
   "main": "./dist/index.js",
@@ -22,6 +22,10 @@
     "./boost-units": {
       "types": "./dist/boost-units.d.ts",
       "import": "./dist/boost-units.js"
+    },
+    "./seasons": {
+      "types": "./dist/seasons.d.ts",
+      "import": "./dist/seasons.js"
     },
     "./public/*": "./public/*",
     "./generated/*": {
@@ -56,6 +60,6 @@
   },
   "dependencies": {
     "camera-controls": "^2.10.1",
-    "@rlrml/subtr-actor": "3.1.1"
+    "@rlrml/subtr-actor": "3.1.2"
   }
 }

@@ -36,7 +36,7 @@ import { ballchasingPlayerUrl, PlatformIcon, rlTrackerPlayerUrl } from "../platf
 import { playerProfileIdPath } from "../playerIdentity";
 import { PrivacyPanel } from "../PrivacyControls";
 import { rankGroupIconUrl, rankIconUrl } from "../rank";
-import { buildSeasonOptions, FREE_TO_PLAY_SEASON_COUNT } from "../seasons";
+import { buildSeasonOptions, LATEST_SEASON_CODE } from "../seasons";
 import { aerialPlaylistKinds as aerialPlaylistKindList } from "../stats/aerialKinds";
 import { AerialsProfileDetail } from "../stats/aerials";
 import { isIgnoredGoalTag } from "../stats/goalTagFilters";
@@ -1783,7 +1783,7 @@ function PlayerStatsSegmentBar({
   );
 }
 
-// Season codes in timeline order (s1..s12 then f1..f23) for period prev/next.
+// Season codes in timeline order (from subtr-actor's SEASON_BOUNDARIES) for period prev/next.
 const orderedSeasonCodes: string[] = buildSeasonOptions("")
   .map((option) => option.value)
   .filter(Boolean);
@@ -1922,7 +1922,7 @@ function PlayerPeriodSelect({
       return;
     }
     if (kind === "season") {
-      applySelection({ kind, anchor: `f${FREE_TO_PLAY_SEASON_COUNT}` });
+      applySelection({ kind, anchor: LATEST_SEASON_CODE });
       return;
     }
     if (kind === "session") {

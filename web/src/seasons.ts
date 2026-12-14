@@ -1,5 +1,19 @@
-export const LEGACY_SEASON_COUNT = 12;
-export const FREE_TO_PLAY_SEASON_COUNT = 23;
+// Season catalog and formatting helpers for the web UI.
+//
+// The canonical competitive-season boundaries live in subtr-actor
+// (`src/domain/replay_model.rs`, mirrored in `@rlrml/player/seasons`) so adding
+// a new season in subtr-actor flows directly into every dropdown and period
+// switcher here without duplicating hardcoded season counts.
+
+import {
+  FREE_TO_PLAY_SEASON_COUNT,
+  LATEST_SEASON_CODE,
+  LEGACY_SEASON_COUNT,
+  SEASON_BOUNDARIES,
+  seasonCode,
+} from "@rlrml/player/seasons";
+
+export { FREE_TO_PLAY_SEASON_COUNT, LATEST_SEASON_CODE, LEGACY_SEASON_COUNT, SEASON_BOUNDARIES };
 
 type SeasonEra = "legacy" | "free-to-play";
 
@@ -49,19 +63,13 @@ export function buildSeasonOptions(
   anyLabel: string,
   options: { newestFirst?: boolean } = {},
 ): Array<{ value: string; label: string }> {
-  // Chronological order (legacy s1..s12 then free-to-play f1..f23). Callers that
-  // step through seasons rely on this order, so `newestFirst` only reverses the
-  // display list for dropdowns — the default order is unchanged.
-  const seasons = [
-    ...Array.from({ length: LEGACY_SEASON_COUNT }, (_, index) => {
-      const value = `s${index + 1}`;
-      return { value, label: formatSeasonLabel(value) };
-    }),
-    ...Array.from({ length: FREE_TO_PLAY_SEASON_COUNT }, (_, index) => {
-      const value = `f${index + 1}`;
-      return { value, label: formatSeasonLabel(value) };
-    }),
-  ];
+  // Chronological order (derived directly from subtr-actor's SEASON_BOUNDARIES).
+  // Callers that step through seasons rely on this order, so `newestFirst` only
+  // reverses the display list for dropdowns — the default order is unchanged.
+  const seasons = SEASON_BOUNDARIES.map(({ season }) => {
+    const value = seasonCode(season);
+    return { value, label: formatSeasonLabel(value) };
+  });
   if (options.newestFirst) seasons.reverse();
   return [{ value: "", label: anyLabel }, ...seasons];
 }
