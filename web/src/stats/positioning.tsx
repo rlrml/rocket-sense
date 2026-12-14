@@ -33,28 +33,7 @@ import {
   teamOutcomeTone,
 } from "./shared";
 
-export const positioningEventTypes = [
-  // PlayerStateSpan facet streams (current analysis runs).
-  "player_activity",
-  "field_third",
-  "field_half",
-  "ball_depth",
-  // Legacy split keys kept so already-indexed rows render until migrated.
-  "ball_depth_behind_ball",
-  "ball_depth_level_with_ball",
-  "ball_depth_ahead_of_ball",
-  "depth_role",
-  "ball_proximity",
-  // Retired streams kept so replays processed before the PlayerStateSpan
-  // unification still render until they are reprocessed.
-  "positioning_activity",
-  "positioning_distance",
-  "positioning_field_zone",
-  "positioning_ball_relative_depth",
-  "positioning_teammate_role",
-  "positioning_ball_proximity",
-  "positioning_goal_context",
-];
+export { positioningEventTypes } from "./statEventTypes";
 
 type PositioningRole = "no_teammates" | "most_back" | "mid" | "most_forward" | "other" | "unknown";
 

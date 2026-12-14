@@ -27,7 +27,7 @@ import {
 } from "./shared";
 import { useSearchParamState } from "./useSearchParamState";
 
-export const possessionEventTypes = ["possession", "player_possession", "ball_half", "ball_third"];
+export { possessionEventTypes } from "./statEventTypes";
 
 type PossessionState = "team_zero" | "team_one" | "neutral";
 type FieldThird = "team_zero_third" | "neutral_third" | "team_one_third";

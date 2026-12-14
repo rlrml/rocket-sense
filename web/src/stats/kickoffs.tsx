@@ -62,7 +62,7 @@ const KickoffContactImage = lazy(() =>
   import("./KickoffContactImage").then((module) => ({ default: module.KickoffContactImage })),
 );
 
-export const kickoffEventTypes = ["kickoff"];
+export { kickoffEventTypes } from "./statEventTypes";
 
 const KICKOFF_TABS = ["stats", "byKickoff"] as const;
 

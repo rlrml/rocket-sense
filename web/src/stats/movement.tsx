@@ -42,17 +42,7 @@ import {
   teamOutcomeTone,
 } from "./shared";
 
-export const movementEventTypes = [
-  "movement",
-  "powerslide",
-  "flip_impulse",
-  "movement.dodge_refresh",
-];
-
-// Movement-flavored mechanics surfaced alongside the movement spans. They are
-// "mechanic" stream events (not movement spans), fetched in addition to the
-// movement event types and counted separately from the per-frame movement data.
-export const movementMechanicEventTypes = ["speed_flip", "half_flip", "wavedash"];
+export { movementEventTypes, movementMechanicEventTypes } from "./statEventTypes";
 
 interface PlayerMovementSummary {
   key: string;

@@ -17,7 +17,8 @@ import { statPlayerRank, type StatPlayerRank } from "./shared";
 // (forward / reverse / side / other), its `direction` handedness, the impulse it
 // imparted to the ball (`ball_speed_change`, `vertical_impulse`), and the carry
 // setup that preceded it (`setup_duration`, `setup_touch_count`).
-export const groundPlayEventTypes = ["flick"];
+import { groundPlayEventTypes } from "./statEventTypes";
+export { groundPlayEventTypes };
 
 // FlickKind from subtr-actor: the dodge direction behind the flick. `other`
 // covers flicks without a clear dodge axis (e.g. missing dodge torque).

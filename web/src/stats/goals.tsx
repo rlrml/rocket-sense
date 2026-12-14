@@ -16,7 +16,7 @@ import { StatPlayerLabel, statPlayerRank } from "./shared";
 import { CopyPlayLink } from "./PlayLink";
 import { isIgnoredGoalTag } from "./goalTagFilters";
 
-export const goalEventTypes = ["goal_context"];
+export { goalEventTypes } from "./statEventTypes";
 
 // Seconds of context shown around each goal when previewing its clip.
 const GOAL_CLIP_PREROLL_SECONDS = 6;

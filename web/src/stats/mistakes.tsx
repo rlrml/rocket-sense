@@ -26,23 +26,7 @@ const EventClipPreview = lazy(() =>
   import("./EventClipPlayer").then((module) => ({ default: module.EventClipPreview })),
 );
 
-export const mistakeEventTypes: readonly string[] = [
-  "too_far_from_play",
-  "stacked_too_close",
-  "bumping_teammate",
-  "overcommitting_last_man",
-  "bang_with_time",
-  "hesitating_on_50",
-  "waiting_to_challenge",
-  "double_committing",
-  "creeping_up_too_far",
-  "poor_landing",
-  "pick_up_small_pads",
-  "bad_kickoff",
-  "bad_fifty",
-  "floating_with_boost",
-  "bad_defensive_touch",
-];
+export { mistakeEventTypes } from "./statEventTypes";
 
 interface MistakeKindCopy {
   label: string;

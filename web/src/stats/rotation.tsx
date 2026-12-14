@@ -1,15 +1,8 @@
 import { useMemo } from "react";
 import type { MechanicEventResponse, ReplayPlayer } from "../types";
 
-export const rotationEventTypes = [
-  "rotation_role",
-  // Legacy split keys kept so already-indexed rows render until migrated.
-  "rotation_role_first_man",
-  "rotation_role_second_man",
-  "rotation_role_third_man",
-  "rotation_role_ambiguous",
-  "rotation_role_unknown",
-];
+import { rotationEventTypes } from "./statEventTypes";
+export { rotationEventTypes };
 
 type RotationRole = "first_man" | "second_man" | "third_man" | "ambiguous" | "unknown";
 

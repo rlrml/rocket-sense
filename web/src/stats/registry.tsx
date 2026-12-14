@@ -24,25 +24,68 @@ import type {
   ReplayPlayerMovementSummary,
   ReplayPlayerPositioningSummary,
 } from "../types";
-import { AerialsDetail, aerialEventTypes } from "./aerials";
 import { boostEventTypes } from "./boostUnits";
-import { CoreDetail, coreEventTypes } from "./core";
-import { GoalsDetail, goalEventTypes } from "./goals";
-import { GroundPlayDetail, groundPlayEventTypes } from "./groundPlay";
-import { KickoffDetail, kickoffEventTypes } from "./kickoffs";
-import { MechanicsDetail, mechanicEventTypes } from "./mechanics";
-import { MistakesDetail, mistakeEventTypes } from "./mistakes";
-import { MovementDetail, movementEventTypes, movementMechanicEventTypes } from "./movement";
-import { PositioningDetail, positioningEventTypes } from "./positioning";
-import { PossessionDetail, possessionEventTypes } from "./possession";
-import { RotationDetail, rotationEventTypes } from "./rotation";
-import { ShotMapDetail, shotMapEventTypes } from "./shotMap";
-import { TouchesDetail, touchEventTypes } from "./touches";
+import {
+  aerialEventTypes,
+  coreEventTypes,
+  goalEventTypes,
+  groundPlayEventTypes,
+  kickoffEventTypes,
+  mechanicEventTypes,
+  mistakeEventTypes,
+  movementEventTypes,
+  movementMechanicEventTypes,
+  positioningEventTypes,
+  possessionEventTypes,
+  rotationEventTypes,
+  shotMapEventTypes,
+  touchEventTypes,
+} from "./statEventTypes";
 
-// Lazily load BoostDetail so recharts (~350 kB) is only downloaded when a user
-// opens the Boost tab rather than eagerly on every replay/player page load.
+// Lazily load every per-replay detail view so routes that only need stat-group
+// metadata (like PlayerProfilePage) and replay tabs never download unrelated
+// detail bundles (kickoffs, boost/recharts, possession, hidden views, etc.).
+const AerialsDetail = lazyWithChunkLoadRecovery(() =>
+  import("./aerials").then((module) => ({ default: module.AerialsDetail })),
+);
 const BoostDetail = lazyWithChunkLoadRecovery(() =>
   import("./boost").then((module) => ({ default: module.BoostDetail })),
+);
+const CoreDetail = lazyWithChunkLoadRecovery(() =>
+  import("./core").then((module) => ({ default: module.CoreDetail })),
+);
+const GoalsDetail = lazyWithChunkLoadRecovery(() =>
+  import("./goals").then((module) => ({ default: module.GoalsDetail })),
+);
+const GroundPlayDetail = lazyWithChunkLoadRecovery(() =>
+  import("./groundPlay").then((module) => ({ default: module.GroundPlayDetail })),
+);
+const KickoffDetail = lazyWithChunkLoadRecovery(() =>
+  import("./kickoffs").then((module) => ({ default: module.KickoffDetail })),
+);
+const MechanicsDetail = lazyWithChunkLoadRecovery(() =>
+  import("./mechanics").then((module) => ({ default: module.MechanicsDetail })),
+);
+const MistakesDetail = lazyWithChunkLoadRecovery(() =>
+  import("./mistakes").then((module) => ({ default: module.MistakesDetail })),
+);
+const MovementDetail = lazyWithChunkLoadRecovery(() =>
+  import("./movement").then((module) => ({ default: module.MovementDetail })),
+);
+const PositioningDetail = lazyWithChunkLoadRecovery(() =>
+  import("./positioning").then((module) => ({ default: module.PositioningDetail })),
+);
+const PossessionDetail = lazyWithChunkLoadRecovery(() =>
+  import("./possession").then((module) => ({ default: module.PossessionDetail })),
+);
+const RotationDetail = lazyWithChunkLoadRecovery(() =>
+  import("./rotation").then((module) => ({ default: module.RotationDetail })),
+);
+const ShotMapDetail = lazyWithChunkLoadRecovery(() =>
+  import("./shotMap").then((module) => ({ default: module.ShotMapDetail })),
+);
+const TouchesDetail = lazyWithChunkLoadRecovery(() =>
+  import("./touches").then((module) => ({ default: module.TouchesDetail })),
 );
 
 export interface StatDetailProps {

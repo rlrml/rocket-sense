@@ -18,7 +18,7 @@ import { StatPlayerLabel, statPlayerRank, type StatPlayerRank } from "./shared";
 // (indexed before that merge) instead have separate "kill" (demolisher) and
 // "death" (victim) events; both shapes are tallied so the page works without
 // reprocessing.
-export const coreEventTypes: string[] = ["core_player_scoreboard", "demolition", "kill", "death"];
+export { coreEventTypes } from "./statEventTypes";
 
 interface CorePlayerSummary {
   key: string;
