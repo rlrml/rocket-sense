@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useMemo } from "react";
 import type {
   MechanicEventResponse,
   PositioningCohortSummary,
@@ -33,28 +33,7 @@ import {
   teamOutcomeTone,
 } from "./shared";
 
-export const positioningEventTypes = [
-  // PlayerStateSpan facet streams (current analysis runs).
-  "player_activity",
-  "field_third",
-  "field_half",
-  "ball_depth",
-  // Legacy split keys kept so already-indexed rows render until migrated.
-  "ball_depth_behind_ball",
-  "ball_depth_level_with_ball",
-  "ball_depth_ahead_of_ball",
-  "depth_role",
-  "ball_proximity",
-  // Retired streams kept so replays processed before the PlayerStateSpan
-  // unification still render until they are reprocessed.
-  "positioning_activity",
-  "positioning_distance",
-  "positioning_field_zone",
-  "positioning_ball_relative_depth",
-  "positioning_teammate_role",
-  "positioning_ball_proximity",
-  "positioning_goal_context",
-];
+export { positioningEventTypes } from "./statEventTypes";
 
 type PositioningRole = "no_teammates" | "most_back" | "mid" | "most_forward" | "other" | "unknown";
 
@@ -107,9 +86,13 @@ export function PositioningDetail({
   // Single game and replay group both fold raw span events into one row per
   // player; the group variant just spans every replay (summaries dedupe by
   // player key). Both render through the shared view below.
-  const summaries = applyReplayPositioningSummaries(
-    playerPositioningSummaries(players, events),
-    positioningSummaries,
+  const summaries = useMemo(
+    () =>
+      applyReplayPositioningSummaries(
+        playerPositioningSummaries(players, events),
+        positioningSummaries,
+      ),
+    [events, players, positioningSummaries],
   );
   // A player can appear on either team across a group's replays, so their
   // aggregated `team` is null and team-relative colouring would collapse every

@@ -14,7 +14,7 @@ const EventClipPreview = lazy(() =>
   import("./EventClipPlayer").then((module) => ({ default: module.EventClipPreview })),
 );
 
-export const shotMapEventTypes = ["goal_context", "touch"];
+export { shotMapEventTypes } from "./statEventTypes";
 
 export function ShotMapDetail({
   events,

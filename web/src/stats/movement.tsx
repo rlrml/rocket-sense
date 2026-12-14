@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useMemo } from "react";
 import type {
   MechanicEventResponse,
   MovementCohortSummary,
@@ -42,17 +42,7 @@ import {
   teamOutcomeTone,
 } from "./shared";
 
-export const movementEventTypes = [
-  "movement",
-  "powerslide",
-  "flip_impulse",
-  "movement.dodge_refresh",
-];
-
-// Movement-flavored mechanics surfaced alongside the movement spans. They are
-// "mechanic" stream events (not movement spans), fetched in addition to the
-// movement event types and counted separately from the per-frame movement data.
-export const movementMechanicEventTypes = ["speed_flip", "half_flip", "wavedash"];
+export { movementEventTypes, movementMechanicEventTypes } from "./statEventTypes";
 
 interface PlayerMovementSummary {
   key: string;
@@ -116,9 +106,13 @@ export function MovementDetail({
   subjectSubtitle?: string;
   movementSummaries?: ReplayPlayerMovementSummary[];
 }) {
-  const summaries = applyReplayMovementSummaries(
-    playerMovementSummaries(players, events, durationSeconds),
-    movementSummaries,
+  const summaries = useMemo(
+    () =>
+      applyReplayMovementSummaries(
+        playerMovementSummaries(players, events, durationSeconds),
+        movementSummaries,
+      ),
+    [durationSeconds, events, movementSummaries, players],
   );
 
   if (!summaries.some(hasMovementData)) {

@@ -1,35 +1,10 @@
+import { useMemo } from "react";
 import { playerProfilePath } from "../playerIdentity";
 import type { MechanicEventResponse, ReplayPlayer } from "../types";
 import { SegmentedBar, StatPlayerLabel, statPlayerRank } from "./shared";
 
-export const mechanicEventTypes = [
-  "ceiling_shot",
-  "backboard_bounce",
-  "wall_aerial",
-  "center",
-  "flick",
-  "musty_flick",
-  "dodge_reset",
-  "flip_reset",
-  "flip_reset_followup_dodge",
-  "double_tap",
-  "one_timer",
-  "pass",
-  "pinch",
-  "ball_carry",
-  "controlled_play",
-  "rush",
-  "dodge",
-  "speed_flip",
-  "half_flip",
-  "half_volley",
-  "wavedash",
-  "whiff",
-  "powerslide",
-  "touch",
-  "bump",
-  "fifty_fifty",
-];
+import { mechanicEventTypes } from "./statEventTypes";
+export { mechanicEventTypes };
 
 interface MechanicsDetailProps {
   events: MechanicEventResponse[];
@@ -73,8 +48,17 @@ interface MechanicLeaderboard {
   players: MechanicPlayerCount[];
 }
 
+const mechanicEventTypeSet = new Set(mechanicEventTypes);
+
 export function MechanicsDetail({ events, players, scope = "replay" }: MechanicsDetailProps) {
-  const mechanicEvents = events.filter((event) => mechanicEventTypes.includes(event.event_type));
+  const mechanicEvents = useMemo(
+    () => events.filter((event) => mechanicEventTypeSet.has(event.event_type)),
+    [events],
+  );
+  const groupLeaderboards = useMemo(
+    () => (scope === "group" ? mechanicLeaderboards(mechanicEvents, players) : null),
+    [mechanicEvents, players, scope],
+  );
 
   if (!mechanicEvents.length) {
     return (
@@ -84,12 +68,9 @@ export function MechanicsDetail({ events, players, scope = "replay" }: Mechanics
     );
   }
 
-  if (scope === "group") {
+  if (scope === "group" && groupLeaderboards) {
     return (
-      <MechanicLeaderboards
-        mechanics={mechanicLeaderboards(mechanicEvents, players)}
-        totalEvents={mechanicEvents.length}
-      />
+      <MechanicLeaderboards mechanics={groupLeaderboards} totalEvents={mechanicEvents.length} />
     );
   }
 

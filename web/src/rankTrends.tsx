@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
@@ -476,6 +476,7 @@ export function RankTrendsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
   const [section, setSection] = useState("featured");
 
   const query = searchParams.toString();
@@ -531,7 +532,7 @@ export function RankTrendsPage() {
 
   const visibleMetrics: RankTrendMetric[] = useMemo(() => {
     if (!data) return [];
-    const term = search.trim().toLowerCase();
+    const term = deferredSearch.trim().toLowerCase();
     if (term) {
       // Search spans every sub-page.
       return data.metrics
@@ -552,7 +553,7 @@ export function RankTrendsPage() {
     return data.metrics
       .filter((metric) => metricSection(metric) === section)
       .sort((a, b) => a.label.localeCompare(b.label));
-  }, [data, search, section]);
+  }, [data, deferredSearch, section]);
 
   const total = data?.metrics.length ?? 0;
 

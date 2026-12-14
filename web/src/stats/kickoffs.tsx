@@ -62,7 +62,7 @@ const KickoffContactImage = lazy(() =>
   import("./KickoffContactImage").then((module) => ({ default: module.KickoffContactImage })),
 );
 
-export const kickoffEventTypes = ["kickoff"];
+export { kickoffEventTypes } from "./statEventTypes";
 
 const KICKOFF_TABS = ["stats", "byKickoff"] as const;
 
@@ -1589,6 +1589,7 @@ function KickoffCard({
   const blueSupport = kickoff.teamZeroSupport;
   const orangeSupport = kickoff.teamOneSupport;
   const contactPreviewId = kickoff.firstTouch.frame == null ? null : kickoff.event.id;
+  const pathPlayers = useMemo(() => kickoffPathPlayers(kickoff), [kickoff]);
 
   // The card is a clickable region but it contains its own interactive controls
   // (the per-player perspective buttons), so it can't be a <button> — nested
@@ -1696,7 +1697,7 @@ function KickoffCard({
                   startFrame={kickoffPathStartFrame(kickoff)}
                   endFrame={kickoffPathEndFrame(kickoff)}
                   winningTeam={kickoff.winningTeam}
-                  players={kickoffPathPlayers(kickoff)}
+                  players={pathPlayers}
                 />
               </Suspense>
             </section>
@@ -2258,18 +2259,34 @@ function nextKickoffPossession(
   possessionSpans: PossessionSpan[],
 ): KickoffPossession | null {
   const cutoff = endTime ?? startTime;
-  if (cutoff == null) return null;
-  const matchingSpan = possessionSpans.find((span) => {
-    if (span.startTime == null) return false;
-    if (span.playerKey == null && span.team == null) return false;
-    if (possessionTeam != null && span.team != null && span.team !== possessionTeam) return false;
-    return (
+  if (cutoff == null || possessionSpans.length === 0) return null;
+  const minStart = Math.min(cutoff, startTime ?? cutoff) - 0.1;
+  // `possessionSpans` is sorted by `startTime` ascending; binary-search to the
+  // earliest span that can satisfy either condition.
+  let lo = 0;
+  let hi = possessionSpans.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const midStart = possessionSpans[mid].startTime ?? Number.POSITIVE_INFINITY;
+    if (midStart < minStart) lo = mid + 1;
+    else hi = mid;
+  }
+  let matchingSpan: PossessionSpan | undefined;
+  for (let i = lo; i < possessionSpans.length; i += 1) {
+    const span = possessionSpans[i];
+    if (span.startTime == null) continue;
+    if (span.playerKey == null && span.team == null) continue;
+    if (possessionTeam != null && span.team != null && span.team !== possessionTeam) continue;
+    if (
       span.startTime >= cutoff - 0.1 ||
       (span.endTime != null &&
         span.endTime >= cutoff &&
         span.startTime >= (startTime ?? cutoff) - 0.1)
-    );
-  });
+    ) {
+      matchingSpan = span;
+      break;
+    }
+  }
   if (!matchingSpan) return null;
   return {
     playerKey: matchingSpan.playerKey,

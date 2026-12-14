@@ -13,6 +13,13 @@ import { playerProfileIdPath } from "./playerIdentity";
 import type { FavoritesResponse } from "./types";
 
 const EMPTY_FAVORITES: FavoritesResponse = { players: [], uploaders: [] };
+const favoritesChangeEvent = "rocket-sense-favorites-change";
+
+function notifyFavoritesChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(favoritesChangeEvent));
+  }
+}
 
 interface FavoritesState {
   favorites: FavoritesResponse;
@@ -32,6 +39,14 @@ function useFavorites(enabled: boolean): FavoritesState {
   const [favorites, setFavorites] = useState<FavoritesResponse>(EMPTY_FAVORITES);
   const [loading, setLoading] = useState(enabled);
   const [nonce, setNonce] = useState(0);
+
+  useEffect(() => {
+    function handleChange() {
+      setNonce((value) => value + 1);
+    }
+    window.addEventListener(favoritesChangeEvent, handleChange);
+    return () => window.removeEventListener(favoritesChangeEvent, handleChange);
+  }, []);
 
   useEffect(() => {
     if (!enabled) {
@@ -76,7 +91,7 @@ function useFavorites(enabled: boolean): FavoritesState {
       } else {
         await addFavoritePlayer(platform, platformPlayerId);
       }
-      setNonce((value) => value + 1);
+      notifyFavoritesChanged();
     },
     [isPlayerFavorited],
   );
@@ -88,7 +103,7 @@ function useFavorites(enabled: boolean): FavoritesState {
       } else {
         await addFavoriteUploader(userId);
       }
-      setNonce((value) => value + 1);
+      notifyFavoritesChanged();
     },
     [isUploaderFavorited],
   );

@@ -120,8 +120,12 @@ function integerBuckets(values: number[], options: IntegerBucketOptions = {}): I
     const lowerBounded = minBucket == null ? value : Math.max(value, minBucket);
     return maxBucket == null ? lowerBounded : Math.min(lowerBounded, maxBucket);
   });
-  const lo = Math.min(floor, minBucket ?? floor, ...bucketValues);
-  let hi = Math.max(floor, maxBucket ?? floor, ...bucketValues);
+  let lo = Math.min(floor, minBucket ?? floor);
+  let hi = Math.max(floor, maxBucket ?? floor);
+  for (const value of bucketValues) {
+    if (value < lo) lo = value;
+    if (value > hi) hi = value;
+  }
   // Guard against a degenerate single-bucket span rendering as one giant bar.
   if (lo === hi) hi = lo + 1;
   const buckets: IntegerBucket[] = [];
@@ -241,8 +245,8 @@ function Histogram({
     () => integerBuckets(values, { minBucket, maxBucket }),
     [maxBucket, minBucket, values],
   );
-  const meanValue = mean(values);
-  const medianValue = median(values);
+  const meanValue = useMemo(() => mean(values), [values]);
+  const medianValue = useMemo(() => median(values), [values]);
   const ownMaxShare = Math.max(
     0,
     ...buckets.map((bucket) => (values.length > 0 ? bucket.count / values.length : 0)),

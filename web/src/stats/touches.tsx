@@ -40,7 +40,7 @@ import { touchIntentionValue, touchPayloadValue } from "./touchTags";
 //   - kind:      hit strength (control / medium / hard hit)
 //   - category:  action/possession (shot / save / clear / pass / boom / advance / dribble)
 //   - location:  where it happened (ground / aerial / high aerial / wall)
-export const touchEventTypes = ["touch"];
+export { touchEventTypes } from "./statEventTypes";
 
 type TouchComparisonMode = "players" | "teams";
 type TouchMetric = "count" | "advance";

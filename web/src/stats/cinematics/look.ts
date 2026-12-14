@@ -38,6 +38,8 @@ export function createFreeLookControl(options: {
     pitch: 0,
     lastX: 0,
     lastY: 0,
+    containerHeight: 208,
+    lastApplyMs: 0,
   };
   let attached = false;
 
@@ -47,6 +49,7 @@ export function createFreeLookControl(options: {
     look.snapping = false;
     look.lastX = e.clientX;
     look.lastY = e.clientY;
+    look.containerHeight = Math.max(1, container.clientHeight);
     (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
   }
 
@@ -57,7 +60,7 @@ export function createFreeLookControl(options: {
     look.lastX = e.clientX;
     look.lastY = e.clientY;
     const camera = player.sceneState.camera;
-    const height = Math.max(1, container.clientHeight);
+    const height = look.containerHeight;
     const sens = ((LOOK_SENSITIVITY * 2 * Math.tan((camera.fov * Math.PI) / 360)) / height) * 1.6;
     look.yaw -= dx * sens;
     look.pitch -= dy * sens;
@@ -67,6 +70,7 @@ export function createFreeLookControl(options: {
     if (!look.active) return;
     look.active = false;
     look.snapping = true;
+    look.lastApplyMs = performance.now();
   }
 
   return {
@@ -95,8 +99,12 @@ export function createFreeLookControl(options: {
     apply(render: PlayerRenderContext, followCarId: string | null) {
       if (!look.active && !look.snapping) return;
       if (look.snapping) {
-        look.yaw *= AW_USER_LOOK_DECAY;
-        look.pitch *= AW_USER_LOOK_DECAY;
+        const now = performance.now();
+        const dtSec = Math.min(0.1, Math.max(0.001, (now - look.lastApplyMs) / 1000));
+        look.lastApplyMs = now;
+        const decay = Math.pow(AW_USER_LOOK_DECAY, dtSec * 60);
+        look.yaw *= decay;
+        look.pitch *= decay;
         if (Math.abs(look.yaw) < 0.003 && Math.abs(look.pitch) < 0.003) {
           look.snapping = false;
           look.yaw = 0;

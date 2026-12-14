@@ -140,6 +140,23 @@ function bucketKeyForPoint(point: PlayerTimelinePoint, kind: BucketKind): string
 // Group the (chronological) points into contiguous session/day/week buckets,
 // each labelled + linked to its period-scoped stats and annotated with the
 // entry/exit MMR that makes the list chain sensibly.
+const timelineDateFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+const timelineTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  hour: "numeric",
+  minute: "2-digit",
+});
+const timelineDateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+});
+
 function buildBucketRows(
   points: PlayerTimelinePoint[],
   sessions: PlayerTimelineSession[],
@@ -190,30 +207,14 @@ function buildBucketRows(
       // usual case for gap-clustered sessions); otherwise spell out both ends.
       const start = new Date(startIso);
       const end = new Date(endIso);
-      const timeOpts: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
-      const dateOpts: Intl.DateTimeFormatOptions = {
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-      };
       label =
         start.toDateString() === end.toDateString()
-          ? `${start.toLocaleDateString(undefined, dateOpts)}, ${start.toLocaleTimeString(
-              undefined,
-              timeOpts,
-            )} – ${end.toLocaleTimeString(undefined, timeOpts)}`
-          : `${start.toLocaleString(undefined, { ...dateOpts, ...timeOpts })} – ${end.toLocaleString(
-              undefined,
-              { ...dateOpts, ...timeOpts },
-            )}`;
+          ? `${timelineDateFormatter.format(start)}, ${timelineTimeFormatter.format(start)} – ${timelineTimeFormatter.format(end)}`
+          : `${timelineDateTimeFormatter.format(start)} – ${timelineDateTimeFormatter.format(end)}`;
     } else {
       selection = { kind, anchor: key };
       bounds = periodBounds(selection)!;
-      const dayLabel = bounds.after.toLocaleDateString(undefined, {
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-      });
+      const dayLabel = timelineDateFormatter.format(bounds.after);
       label = kind === "day" ? dayLabel : `Week of ${dayLabel}`;
     }
 
@@ -472,9 +473,21 @@ export function PlayerTimelineSection({
 
   // Full observed MMR range (all games) sets the y-axis + tier bands so the
   // per-bucket line has real context around it.
-  const mmrValues = points.map(plottableMmr).filter((value): value is number => value != null);
-  const yMin = mmrValues.length > 0 ? Math.floor(Math.min(...mmrValues) / 20) * 20 - 20 : 0;
-  const yMax = mmrValues.length > 0 ? Math.ceil(Math.max(...mmrValues) / 20) * 20 + 20 : 100;
+  const { yMin, yMax } = useMemo(() => {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const point of points) {
+      const mmr = plottableMmr(point);
+      if (mmr == null) continue;
+      if (mmr < min) min = mmr;
+      if (mmr > max) max = mmr;
+    }
+    if (!Number.isFinite(min)) return { yMin: 0, yMax: 100 };
+    return {
+      yMin: Math.floor(min / 20) * 20 - 20,
+      yMax: Math.ceil(max / 20) * 20 + 20,
+    };
+  }, [points]);
 
   // Tier bands from the dominant playlist group only: MMR thresholds differ per
   // playlist, so mixing groups would smear the bands.

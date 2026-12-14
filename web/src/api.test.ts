@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  addFavoritePlayer,
   clearAccessToken,
   createMistakeReview,
   deleteReplay,
+  getCurrentUser,
+  getFavorites,
   getPlayerStatOverview,
   getProcessingVersion,
   getReplay,
@@ -327,7 +330,6 @@ describe("api in-memory caching, deduplication, and invalidation", () => {
     // Delete evicts r1 from replayCache and clears data caches.
     fetchMock.mockResolvedValueOnce(jsonResponse(null, 204));
     await deleteReplay("r1");
-    fetchMock.mockResolvedValueOnce(jsonResponse({ replays: [], count: 0, offset: 0 }));
     fetchMock.mockResolvedValueOnce(jsonResponse(makeReplay("r1")));
     await getReplay("r1");
 
@@ -359,5 +361,42 @@ describe("api in-memory caching, deduplication, and invalidation", () => {
 
     resolveStale(jsonResponse({ reviews: [] }));
     await expect(stale).resolves.toEqual({ reviews: [] });
+  });
+
+  it("canonicalizes query parameter order for cached reads and caches current user / favorites", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ replay_count: 5 }));
+    const p1 = new URLSearchParams([
+      ["team-size", "3v3"],
+      ["game-type", "ranked"],
+    ]);
+    const p2 = new URLSearchParams([
+      ["game-type", "ranked"],
+      ["team-size", "3v3"],
+    ]);
+    await getPlayerStatOverview("steam", "123", p1);
+    await getPlayerStatOverview("steam", "123", p2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "u1", display_name: "Test" }));
+    await getCurrentUser();
+    await getCurrentUser();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ players: [], uploaders: [] }));
+    await getFavorites();
+    await getFavorites();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(null, 204));
+    await addFavoritePlayer("steam", "123");
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        players: [{ platform: "steam", platform_player_id: "123" }],
+        uploaders: [],
+      }),
+    );
+    const updated = await getFavorites();
+    expect(updated.players).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 });

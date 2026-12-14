@@ -16,7 +16,7 @@ import { StatPlayerLabel, statPlayerRank } from "./shared";
 import { CopyPlayLink } from "./PlayLink";
 import { isIgnoredGoalTag } from "./goalTagFilters";
 
-export const goalEventTypes = ["goal_context"];
+export { goalEventTypes } from "./statEventTypes";
 
 // Seconds of context shown around each goal when previewing its clip.
 const GOAL_CLIP_PREROLL_SECONDS = 6;
@@ -217,7 +217,7 @@ function GroupGoalsDetail({ goals, players }: { goals: GoalRow[]; players: Repla
 }
 
 function GoalScorerLeaderboard({ goals, players }: { goals: GoalRow[]; players: ReplayPlayer[] }) {
-  const rows = scorerRows(goals, players);
+  const rows = useMemo(() => scorerRows(goals, players), [goals, players]);
 
   return (
     <div className="table-frame compact-table stat-leaderboard-table">
@@ -264,7 +264,7 @@ function GoalScorerLeaderboard({ goals, players }: { goals: GoalRow[]; players: 
 }
 
 export function GoalTagLeaderboard({ goals }: { goals: GoalRow[] }) {
-  const rows = goalTagRows(goals);
+  const rows = useMemo(() => goalTagRows(goals), [goals]);
 
   if (!rows.length) {
     return <div className="stat-empty">No goal tags are available for this group yet.</div>;
@@ -711,8 +711,46 @@ function normalizePlatform(value: string): string {
   return lower;
 }
 
+interface IndexedTouch {
+  frame: number;
+  touchId: number | null;
+  at: { x: number; y: number };
+  team: number | null;
+  playerKey: string;
+}
+
+function indexTouchesByReplay(events: MechanicEventResponse[]): Map<string, IndexedTouch[]> {
+  const byReplay = new Map<string, IndexedTouch[]>();
+  for (const event of events) {
+    if (event.event_type !== "touch") continue;
+    const payload = (event.payload ?? {}) as Record<string, unknown>;
+    const frame = numberField(payload, "frame");
+    if (frame == null) continue;
+    const at = arrayPoint(payload, "ball_position") ?? arrayPoint(payload, "player_position");
+    if (!at) continue;
+    const touchId = numberField(payload, "touch_id");
+    const replayKey = event.replay_id ?? "";
+    let list = byReplay.get(replayKey);
+    if (!list) {
+      list = [];
+      byReplay.set(replayKey, list);
+    }
+    list.push({
+      frame,
+      touchId,
+      at,
+      team: event.team ?? teamField(payload, "team_is_team_0"),
+      playerKey: event.player_id ?? event.player_name ?? String(touchId ?? frame),
+    });
+  }
+  for (const list of byReplay.values()) {
+    list.sort((left, right) => left.frame - right.frame);
+  }
+  return byReplay;
+}
+
 export function buildGoalRows(events: MechanicEventResponse[]): GoalRow[] {
-  const touchEvents = events.filter((event) => event.event_type === "touch");
+  const touchesByReplay = indexTouchesByReplay(events);
   return events
     .filter((event) => event.event_type === "goal_context")
     .map((event) => ({ event, sortKey: goalTime(event) ?? 0 }))
@@ -723,6 +761,7 @@ export function buildGoalRows(events: MechanicEventResponse[]): GoalRow[] {
       const payload = (event.payload ?? {}) as Record<string, unknown>;
       const anchorFrame = eventAnchorFrame(event, ["scorer_last_touch.frame"]);
       const scoringTouch = goalScoringTouch(payload);
+      const replayTouches = touchesByReplay.get(event.replay_id ?? "");
       return {
         event,
         index,
@@ -733,7 +772,9 @@ export function buildGoalRows(events: MechanicEventResponse[]): GoalRow[] {
         pressureBeforeGoal: numberField(payload, "pressure_duration_before_goal"),
         anchorFrame,
         scoringTouch,
-        buildupTouches: goalBuildupTouches(anchorFrame, scoringTouch?.touchId ?? null, touchEvents),
+        buildupTouches: replayTouches
+          ? goalBuildupTouches(anchorFrame, scoringTouch?.touchId ?? null, replayTouches)
+          : [],
         types: goalTypes(payload),
       };
     });
@@ -744,31 +785,30 @@ export function buildGoalRows(events: MechanicEventResponse[]): GoalRow[] {
 function goalBuildupTouches(
   anchorFrame: number | null,
   scoringTouchId: number | null,
-  touchEvents: MechanicEventResponse[],
+  sortedTouches: IndexedTouch[],
 ): GoalBuildupTouch[] {
-  if (anchorFrame == null) return [];
+  if (anchorFrame == null || sortedTouches.length === 0) return [];
   const from = anchorFrame - GOAL_DIAGRAM_BUILDUP_FRAMES;
+  // Binary search for the first touch at or after `from`.
+  let lo = 0;
+  let hi = sortedTouches.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedTouches[mid].frame < from) lo = mid + 1;
+    else hi = mid;
+  }
   const out: GoalBuildupTouch[] = [];
-  for (const event of touchEvents) {
-    const payload = (event.payload ?? {}) as Record<string, unknown>;
-    const frame = numberField(payload, "frame");
-    if (frame == null || frame < from || frame > anchorFrame) continue;
-    const touchId = numberField(payload, "touch_id");
-    if (scoringTouchId != null && touchId != null && touchId === scoringTouchId) continue;
-    // Prefer the ball's contact position (`ball_position`): it lies on the ball's
-    // trajectory, where the touch actually happened. `player_position` is the car
-    // centre — up to a hitbox+ball-radius away from the ball — and is only the
-    // fallback for older events serialized before `ball_position` existed. Both
-    // are [x, y, z] arrays (Vector3fTs).
-    const at = arrayPoint(payload, "ball_position") ?? arrayPoint(payload, "player_position");
-    if (!at) continue;
+  for (let i = lo; i < sortedTouches.length; i += 1) {
+    const touch = sortedTouches[i];
+    if (touch.frame > anchorFrame) break;
+    if (scoringTouchId != null && touch.touchId != null && touch.touchId === scoringTouchId) {
+      continue;
+    }
     out.push({
-      at,
-      frame,
-      // The event's top-level team is reliable; team_is_team_0 in the payload is a
-      // best-effort fallback for very old data.
-      team: event.team ?? teamField(payload, "team_is_team_0"),
-      playerKey: event.player_id ?? event.player_name ?? String(touchId ?? frame),
+      at: touch.at,
+      frame: touch.frame,
+      team: touch.team,
+      playerKey: touch.playerKey,
     });
   }
   return out;

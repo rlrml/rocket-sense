@@ -212,24 +212,35 @@ function GroupStatExplorerSection({
         Boolean(entry.platform && entry.id),
       );
     const params = new URLSearchParams({ group: groupId });
-    Promise.all(
-      identities.map((entry) =>
-        Promise.all([
+    const touchParams = new URLSearchParams({ group: groupId });
+    const AUX_CONCURRENCY = 6;
+    const results: Array<{
+      key: string;
+      boostTotal: PlayerBoostTotal | null;
+      touchBreakdown: TouchAggregateBreakdownResponse | null;
+    }> = [];
+    let nextIndex = 0;
+
+    async function runWorker(): Promise<void> {
+      while (!cancelled) {
+        const index = nextIndex++;
+        if (index >= identities.length) break;
+        const entry = identities[index];
+        const [boostTotal, touchBreakdown] = await Promise.all([
           getPlayerBoostTotals(entry.platform, entry.id, params)
             .then((response) => response.player)
             .catch(() => null),
-          getPlayerStatAggregates(
-            entry.platform,
-            entry.id,
-            new URLSearchParams({ group: groupId }),
-            ["touch"],
-          )
+          getPlayerStatAggregates(entry.platform, entry.id, touchParams, ["touch"])
             .then((response) => response.touch_breakdown)
             .catch(() => null),
-        ]).then(([boostTotal, touchBreakdown]) => ({ key: entry.key, boostTotal, touchBreakdown })),
-      ),
-    )
-      .then((results) => {
+        ]);
+        results.push({ key: entry.key, boostTotal, touchBreakdown });
+      }
+    }
+
+    const workerCount = Math.min(AUX_CONCURRENCY, identities.length);
+    Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+      .then(() => {
         if (cancelled) return;
         const boostMap = new Map<string, PlayerBoostTotal>();
         const touchMap = new Map<string, TouchAggregateBreakdownResponse>();
@@ -530,19 +541,26 @@ export function ReplayGroupStatsPage() {
     setGroupLoading(true);
     setGroupError(null);
     setReplays([]);
-    Promise.all([getReplayGroup(groupId), listReplayGroupReplays(groupId)])
-      .then(([groupResponse, replayResponse]) => {
-        if (!cancelled) {
-          setGroup(groupResponse);
-          setReplays(replayResponse.replays);
-        }
+    // Fetch group metadata and its replay list independently so the page header
+    // and stat explorer can mount as soon as group metadata returns instead of
+    // blocking on the full replay-list payload.
+    const groupPromise = getReplayGroup(groupId)
+      .then((groupResponse) => {
+        if (!cancelled) setGroup(groupResponse);
       })
       .catch((err: Error) => {
         if (!cancelled) setGroupError(err.message);
-      })
-      .finally(() => {
-        if (!cancelled) setGroupLoading(false);
       });
+    const replaysPromise = listReplayGroupReplays(groupId)
+      .then((replayResponse) => {
+        if (!cancelled) setReplays(replayResponse.replays);
+      })
+      .catch((err: Error) => {
+        if (!cancelled) setGroupError((prev) => prev ?? err.message);
+      });
+    Promise.all([groupPromise, replaysPromise]).finally(() => {
+      if (!cancelled) setGroupLoading(false);
+    });
     return () => {
       cancelled = true;
     };
@@ -571,8 +589,8 @@ export function ReplayGroupStatsPage() {
   );
 
   const participantAnalysis = useMemo(() => analyzeReplayGroupParticipants(replays), [replays]);
-  const groupDurationSeconds = sumReplayDurations(replays);
-  const dateRange = replayDateRange(replays);
+  const groupDurationSeconds = useMemo(() => sumReplayDurations(replays), [replays]);
+  const dateRange = useMemo(() => replayDateRange(replays), [replays]);
 
   return (
     <section className="page stats-page replay-group-page">
@@ -952,13 +970,16 @@ function sumReplayDurations(replays: ReplayResponse[]): number | null {
 }
 
 function replayDateRange(replays: ReplayResponse[]): string {
-  const dates = replays
-    .map((replay) => replay.replay_date || replay.created_at)
-    .map((value) => new Date(value))
-    .filter((date) => !Number.isNaN(date.getTime()))
-    .sort((left, right) => left.getTime() - right.getTime());
-  if (dates.length === 0) return "Unknown";
-  const first = formatShortDate(dates[0].toISOString());
-  const last = formatShortDate(dates[dates.length - 1].toISOString());
+  let minMs = Infinity;
+  let maxMs = -Infinity;
+  for (const replay of replays) {
+    const ms = Date.parse(replay.replay_date || replay.created_at);
+    if (Number.isNaN(ms)) continue;
+    if (ms < minMs) minMs = ms;
+    if (ms > maxMs) maxMs = ms;
+  }
+  if (!Number.isFinite(minMs)) return "Unknown";
+  const first = formatShortDate(new Date(minMs).toISOString());
+  const last = formatShortDate(new Date(maxMs).toISOString());
   return first === last ? first : `${first} - ${last}`;
 }

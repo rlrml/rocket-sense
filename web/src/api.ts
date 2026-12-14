@@ -152,9 +152,18 @@ export async function logout(): Promise<void> {
   }
 }
 
+function canonicalPathForCache(path: string): string {
+  const queryIndex = path.indexOf("?");
+  if (queryIndex === -1) return path;
+  const params = new URLSearchParams(path.slice(queryIndex + 1));
+  params.sort();
+  const sorted = params.toString();
+  return sorted ? `${path.slice(0, queryIndex)}?${sorted}` : path.slice(0, queryIndex);
+}
+
 function requestCacheKey(path: string, includeAccessToken: boolean, token: string | null): string {
   const authScope = includeAccessToken && token ? `auth:${token}` : "anon";
-  return `${authScope}:${path}`;
+  return `${authScope}:${canonicalPathForCache(path)}`;
 }
 
 async function executeRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
@@ -286,7 +295,10 @@ export function listReplayGroups(
     params.set("q", q);
   }
   const query = params.toString();
-  return request<ListReplayGroupsResponse>(`/api/v1/replay-groups${query ? `?${query}` : ""}`);
+  return cachedGet<ListReplayGroupsResponse>(
+    `/api/v1/replay-groups${query ? `?${query}` : ""}`,
+    statsReadTtlMs,
+  );
 }
 
 export function getUploadsLeaderboard(
@@ -734,21 +746,10 @@ export async function getReplay(
   const cached = options.forceRefresh ? null : getCachedReplay(replayId);
   if (cached) return cached;
 
-  if (options.forceRefresh) {
-    const replay = await request<ReplayResponse>(
-      `/api/v1/replays/${encodeURIComponent(replayId)}`,
-      { cache: "no-store" },
-    );
-    cacheReplay(replay);
-    return replay;
-  }
-
-  const recentParams = new URLSearchParams({ count: "200" });
-  const recent = await listReplays(recentParams);
-  const recentReplay = recent.replays.find((replay) => replay.id === replayId);
-  if (recentReplay) return recentReplay;
-
-  const replay = await request<ReplayResponse>(`/api/v1/replays/${encodeURIComponent(replayId)}`);
+  const replay = await request<ReplayResponse>(
+    `/api/v1/replays/${encodeURIComponent(replayId)}`,
+    options.forceRefresh ? { cache: "no-store" } : {},
+  );
   cacheReplay(replay);
   return replay;
 }
@@ -1049,6 +1050,7 @@ export function listPlayerEvents(
   scopedParams.set("player-id", playerId);
   scopedParams.delete("count");
   scopedParams.delete("offset");
+  scopedParams.sort();
   const cacheKey = replayEventsKey(
     `player:${playerId}?${scopedParams.toString()}`,
     eventTypes,
@@ -1263,7 +1265,7 @@ export function getAuthOptions(): Promise<AuthOptionsResponse> {
 }
 
 export function getCurrentUser(): Promise<CurrentUserResponse> {
-  return request<CurrentUserResponse>("/api/v1/me");
+  return cachedGet<CurrentUserResponse>("/api/v1/me", statsReadTtlMs);
 }
 
 export function listAdminUsers(): Promise<AdminUsersResponse> {
@@ -1283,7 +1285,7 @@ export function listLinkedIdentities(): Promise<LinkedIdentitiesResponse> {
 }
 
 export function getFavorites(): Promise<FavoritesResponse> {
-  return request<FavoritesResponse>("/api/v1/me/favorites");
+  return cachedGet<FavoritesResponse>("/api/v1/me/favorites", statsReadTtlMs);
 }
 
 // The favorite mutation endpoints return 204 with no body, so they bypass the
@@ -1295,6 +1297,7 @@ async function favoriteMutation(path: string, method: "PUT" | "DELETE"): Promise
     headers.set("Authorization", `Bearer ${token}`);
   }
   const response = await fetch(path, { method, headers });
+  dataReadCache.deleteWhere((key) => key.endsWith(":/api/v1/me/favorites"));
   inFlightGets.invalidate();
   if (!response.ok) {
     const body = await response.text();

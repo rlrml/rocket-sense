@@ -23,15 +23,7 @@ import { touchPayloadValue } from "./touchTags";
 //     its payload carries air_dribble_origin (ground_to_air / wall_to_air)
 //   - goal_context: goal tags flag which finishes were aerial
 //   - touch: classified touches carry a height_band, isolating aerial contacts
-export const aerialEventTypes = [
-  "flip_reset",
-  "double_tap",
-  "air_dribble",
-  "wall_aerial",
-  "ceiling_shot",
-  "goal_context",
-  "touch",
-];
+export { aerialEventTypes } from "./statEventTypes";
 
 interface AerialValue {
   id: string;

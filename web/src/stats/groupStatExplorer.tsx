@@ -505,9 +505,13 @@ export function GroupStatExplorer({
   };
 
   const colsParam = searchParams.get("cols");
-  const columns = (
-    colsParam != null ? colsParam.split(",").filter(Boolean) : defaultColumns
-  ).filter((key) => metricByKey.has(key));
+  const columns = useMemo(
+    () =>
+      (colsParam != null ? colsParam.split(",").filter(Boolean) : defaultColumns).filter((key) =>
+        metricByKey.has(key),
+      ),
+    [colsParam, defaultColumns, metricByKey],
+  );
 
   // Always materialize the default selection into the URL so a freshly-opened
   // table lands on a fully-encoded, shareable link (e.g. `?cols=stat%3Agoal`)
@@ -548,12 +552,15 @@ export function GroupStatExplorer({
 
   const sortKeyParam = searchParams.get("sort");
   const sortDir: "asc" | "desc" = searchParams.get("dir") === "asc" ? "asc" : "desc";
-  const activeSort =
-    sortKeyParam && columns.includes(sortKeyParam)
-      ? { key: sortKeyParam, dir: sortDir }
-      : columns[0]
-        ? { key: columns[0], dir: "desc" as const }
-        : null;
+  const activeSort = useMemo(
+    () =>
+      sortKeyParam && columns.includes(sortKeyParam)
+        ? { key: sortKeyParam, dir: sortDir }
+        : columns[0]
+          ? { key: columns[0], dir: "desc" as const }
+          : null,
+    [columns, sortDir, sortKeyParam],
+  );
   const hasMeasurableColumn = columns.some((key) => metricByKey.get(key)?.measurable);
 
   const copyShareLink = () => {

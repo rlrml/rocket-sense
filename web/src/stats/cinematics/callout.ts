@@ -34,10 +34,26 @@ export class CalloutOverlay {
   private readonly line: SVGLineElement;
   private readonly dot: SVGCircleElement;
   private readonly rewind: HTMLDivElement;
+  private readonly resizeObserver: ResizeObserver | null;
 
-  constructor(private readonly container: HTMLElement) {
+  private boxWidth = BOX_MAX_W;
+  private boxHeight = BOX_EST_H;
+  private lastText = "";
+  private lastColor = "";
+  private lastBoxX = Number.NaN;
+  private lastBoxY = Number.NaN;
+  private lastVisible = false;
+  private lastSvgVisible = false;
+  private lastViewBox = "";
+  private lastDotHidden: boolean | null = null;
+  private lastRewindVisible = false;
+
+  constructor(container: HTMLElement) {
     this.box = document.createElement("div");
     this.box.className = "aw-callout-box";
+    this.box.style.left = "0";
+    this.box.style.top = "0";
+    this.box.style.willChange = "transform";
     this.box.style.display = "none";
     this.message = document.createElement("div");
     this.box.appendChild(this.message);
@@ -65,15 +81,38 @@ export class CalloutOverlay {
     container.appendChild(this.svg);
     container.appendChild(this.box);
     container.appendChild(this.rewind);
+
+    // Track callout box dimensions asynchronously instead of calling
+    // getBoundingClientRect() after style writes every frame (which forces a
+    // synchronous document reflow at 60fps).
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const rect = entries[0]?.contentRect;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          this.boxWidth = this.box.offsetWidth || rect.width;
+          this.boxHeight = this.box.offsetHeight || rect.height;
+        }
+      });
+      this.resizeObserver.observe(this.box);
+    } else {
+      this.resizeObserver = null;
+    }
   }
 
   update(input: CalloutUpdate): void {
     const { width: w, height: h } = input;
-    this.message.textContent = input.text;
-    this.box.style.borderColor = input.color;
-    this.box.style.boxShadow = `0 0 12px ${input.color}73`;
-    this.line.setAttribute("stroke", input.color);
-    this.dot.setAttribute("fill", input.color);
+    const textChanged = input.text !== this.lastText;
+    if (textChanged) {
+      this.lastText = input.text;
+      this.message.textContent = input.text;
+    }
+    if (input.color !== this.lastColor) {
+      this.lastColor = input.color;
+      this.box.style.borderColor = input.color;
+      this.box.style.boxShadow = `0 0 12px ${input.color}73`;
+      this.line.setAttribute("stroke", input.color);
+      this.dot.setAttribute("fill", input.color);
+    }
 
     let boxX: number;
     let boxY: number;
@@ -89,42 +128,73 @@ export class CalloutOverlay {
       boxX = Math.max(6, w - BOX_MAX_W - 12);
       boxY = 10;
     }
-    this.box.style.left = `${boxX}px`;
-    this.box.style.top = `${boxY}px`;
-    this.box.style.display = "block";
+    if (boxX !== this.lastBoxX || boxY !== this.lastBoxY) {
+      this.lastBoxX = boxX;
+      this.lastBoxY = boxY;
+      this.box.style.transform = `translate3d(${boxX}px, ${boxY}px, 0)`;
+    }
+    if (!this.lastVisible) {
+      this.lastVisible = true;
+      this.box.style.display = "block";
+    }
 
     if (!input.anchor) {
-      this.svg.style.display = "none";
+      if (this.lastSvgVisible) {
+        this.lastSvgVisible = false;
+        this.svg.style.display = "none";
+      }
       return;
     }
-    const boxRect = this.box.getBoundingClientRect();
-    const containerRect = this.container.getBoundingClientRect();
-    const boxLeft = boxRect.left - containerRect.left;
-    const boxTop = boxRect.top - containerRect.top;
-    const cx = boxLeft + boxRect.width / 2;
-    const lineEndX = input.anchor.x < cx ? boxLeft : boxLeft + boxRect.width;
-    const lineEndY = boxTop + boxRect.height / 2;
+
+    // Measure once when ResizeObserver is unavailable and text just changed.
+    if (!this.resizeObserver && textChanged) {
+      this.boxWidth = this.box.offsetWidth || BOX_MAX_W;
+      this.boxHeight = this.box.offsetHeight || BOX_EST_H;
+    }
+
+    const cx = boxX + this.boxWidth / 2;
+    const lineEndX = input.anchor.x < cx ? boxX : boxX + this.boxWidth;
+    const lineEndY = boxY + this.boxHeight / 2;
     this.line.setAttribute("x1", String(input.anchor.x));
     this.line.setAttribute("y1", String(input.anchor.y));
     this.line.setAttribute("x2", String(lineEndX));
     this.line.setAttribute("y2", String(lineEndY));
     this.dot.setAttribute("cx", String(input.anchor.x));
     this.dot.setAttribute("cy", String(input.anchor.y));
-    this.dot.style.display = input.dotHidden ? "none" : "";
-    this.svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
-    this.svg.style.display = "block";
+    if (this.lastDotHidden !== input.dotHidden) {
+      this.lastDotHidden = input.dotHidden;
+      this.dot.style.display = input.dotHidden ? "none" : "";
+    }
+    const viewBox = `0 0 ${w} ${h}`;
+    if (viewBox !== this.lastViewBox) {
+      this.lastViewBox = viewBox;
+      this.svg.setAttribute("viewBox", viewBox);
+    }
+    if (!this.lastSvgVisible) {
+      this.lastSvgVisible = true;
+      this.svg.style.display = "block";
+    }
   }
 
   hide(): void {
-    this.box.style.display = "none";
-    this.svg.style.display = "none";
+    if (this.lastVisible) {
+      this.lastVisible = false;
+      this.box.style.display = "none";
+    }
+    if (this.lastSvgVisible) {
+      this.lastSvgVisible = false;
+      this.svg.style.display = "none";
+    }
   }
 
   setRewindVisible(visible: boolean): void {
+    if (this.lastRewindVisible === visible) return;
+    this.lastRewindVisible = visible;
     this.rewind.style.display = visible ? "flex" : "none";
   }
 
   dispose(): void {
+    this.resizeObserver?.disconnect();
     this.box.remove();
     this.svg.remove();
     this.rewind.remove();
