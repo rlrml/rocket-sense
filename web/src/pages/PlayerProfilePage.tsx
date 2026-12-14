@@ -179,6 +179,14 @@ export function PlayerStatsPage({ view = "stats" }: { view?: "stats" | "timeline
     [location.search],
   );
   const playerStatsSearch = playerStatsSearchParams.toString();
+  const rankBenchmarkSearch = useMemo(
+    () => rankBenchmarkRequestSearch(playerStatsSearch, location.search),
+    [location.search, playerStatsSearch],
+  );
+  const kickoffSpawnSearch = useMemo(
+    () => kickoffSpawnRequestSearch(playerStatsSearch, location.search),
+    [location.search, playerStatsSearch],
+  );
   const statsScope = useMemo(
     () => `${resolvedPlatform}\n${resolvedPlatformPlayerId}\n${playerStatsSearch}`,
     [playerStatsSearch, resolvedPlatform, resolvedPlatformPlayerId],
@@ -355,6 +363,52 @@ export function PlayerStatsPage({ view = "stats" }: { view?: "stats" | "timeline
     setRankBenchmarkCohorts(null);
   }, [statsScope]);
 
+  // Refetch only the rank-benchmark supplemental when rank-benchmark-* URL
+  // params change, without unmounting the profile or invalidating other tabs.
+  useEffect(() => {
+    setSupplementalLoaded((current) => {
+      if (current.scope !== statsScope || !current.loaded.rankBenchmark) return current;
+      const nextLoaded = { ...current.loaded };
+      delete nextLoaded.rankBenchmark;
+      return { scope: statsScope, loaded: nextLoaded };
+    });
+    setSupplementalLoading((current) => {
+      if (current.scope !== statsScope || !current.loading.rankBenchmark) return current;
+      const nextLoading = { ...current.loading };
+      delete nextLoading.rankBenchmark;
+      return { scope: statsScope, loading: nextLoading };
+    });
+  }, [rankBenchmarkSearch, statsScope]);
+
+  // Refetch only the kickoff taker/support supplementals when kickoff spawn
+  // filters change, without unmounting the profile or busting other caches.
+  useEffect(() => {
+    setSupplementalLoaded((current) => {
+      if (
+        current.scope !== statsScope ||
+        (!current.loaded.kickoffTaker && !current.loaded.kickoffSupport)
+      ) {
+        return current;
+      }
+      const nextLoaded = { ...current.loaded };
+      delete nextLoaded.kickoffTaker;
+      delete nextLoaded.kickoffSupport;
+      return { scope: statsScope, loaded: nextLoaded };
+    });
+    setSupplementalLoading((current) => {
+      if (
+        current.scope !== statsScope ||
+        (!current.loading.kickoffTaker && !current.loading.kickoffSupport)
+      ) {
+        return current;
+      }
+      const nextLoading = { ...current.loading };
+      delete nextLoading.kickoffTaker;
+      delete nextLoading.kickoffSupport;
+      return { scope: statsScope, loading: nextLoading };
+    });
+  }, [kickoffSpawnSearch, statsScope]);
+
   useEffect(() => {
     let cancelled = false;
     if (!hasResolvedPlayer || isTimelineView) {
@@ -479,6 +533,12 @@ export function PlayerStatsPage({ view = "stats" }: { view?: "stats" | "timeline
 
     let cancelled = false;
     for (const key of missingKeys) {
+      const supplementalSearch =
+        key === "rankBenchmark"
+          ? rankBenchmarkSearch
+          : key === "kickoffTaker" || key === "kickoffSupport"
+            ? kickoffSpawnSearch
+            : playerStatsSearch;
       markSupplementalLoading(key, true);
       markSupplementalError(key, null);
       fetchPlayerSupplemental(
@@ -486,7 +546,7 @@ export function PlayerStatsPage({ view = "stats" }: { view?: "stats" | "timeline
         activeGroup.id,
         resolvedPlatform,
         resolvedPlatformPlayerId,
-        playerStatsSearch,
+        supplementalSearch,
       )
         .then((response) => {
           if (!cancelled) applySupplementalResponse(key, response);
@@ -502,8 +562,10 @@ export function PlayerStatsPage({ view = "stats" }: { view?: "stats" | "timeline
         .finally(() => {
           if (!cancelled) {
             markSupplementalLoaded(key);
-            markSupplementalLoading(key, false);
           }
+          // Always clear the loading bit even if the user switched tabs mid-flight,
+          // otherwise returning to a tab sharing this supplemental stays stuck loading.
+          markSupplementalLoading(key, false);
         });
     }
 
@@ -515,9 +577,12 @@ export function PlayerStatsPage({ view = "stats" }: { view?: "stats" | "timeline
     activeSupplementalKeyList,
     hasResolvedPlayer,
     isTimelineView,
+    kickoffSpawnSearch,
     playerStatsSearch,
+    rankBenchmarkSearch,
     resolvedPlatform,
     resolvedPlatformPlayerId,
+    scopedSupplementalLoaded,
     statsScope,
   ]);
 
@@ -1066,17 +1131,26 @@ function fetchPlayerSupplemental(
   | PositioningSummaryResponse
   | RankBenchmarkCohortsResponse
 > {
-  const params = new URLSearchParams(search);
+  if (key === "rankBenchmark") {
+    const params = playerStatsRequestSearchParams(search);
+    copyParams(params, new URLSearchParams(search), RANK_BENCHMARK_PARAMS);
+    return getRankBenchmarkCohorts(platform, platformPlayerId, params);
+  }
+  if (key === "kickoffTaker" || key === "kickoffSupport") {
+    const params = playerStatsRequestSearchParams(search);
+    copyParams(params, new URLSearchParams(search), KICKOFF_SPAWN_PARAMS);
+    return getPlayerKickoffSummary(
+      platform,
+      platformPlayerId,
+      params,
+      key === "kickoffTaker" ? "taker" : "support",
+    );
+  }
+  const params = playerStatsRequestSearchParams(search);
   if (isPlayerOverviewSupplementalKey(key)) {
     params.set("include-goal-tags", String(key === "overviewGoalTags"));
     params.set("include-rotation", String(key === "overviewRotation"));
     return getPlayerStatOverview(platform, platformPlayerId, params);
-  }
-  if (key === "kickoffTaker") {
-    return getPlayerKickoffSummary(platform, platformPlayerId, params, "taker");
-  }
-  if (key === "kickoffSupport") {
-    return getPlayerKickoffSummary(platform, platformPlayerId, params, "support");
   }
   if (key === "kickoffFilter") {
     // This summary powers the spawn-shape controls. Keep it role-neutral so
@@ -1089,9 +1163,6 @@ function fetchPlayerSupplemental(
   }
   if (key === "movementSummary") {
     return getPlayerMovementSummary(platform, platformPlayerId, params);
-  }
-  if (key === "rankBenchmark") {
-    return getRankBenchmarkCohorts(platform, platformPlayerId, params);
   }
   return getPlayerPossessionSummary(platform, platformPlayerId, params);
 }
@@ -1221,27 +1292,31 @@ function usePlayerOutcomeStatBundles({
     Promise.all(
       playerOutcomeOptions.map(async (option) => {
         const outcomeSearch = searchWithPlayerOutcome(search, option.queryValue);
-        let bundle = emptyPlayerStatsOutcomeBundle(option.key, option.label, outcomeSearch);
-        const stats = await getPlayerStatAggregates(
-          platform,
-          platformPlayerId,
-          playerAggregateSearchParams(activeGroup.id, outcomeSearch),
-          activeGroup.terms,
-          playerAggregateRequestOptions(activeGroup.id),
-        );
-        bundle = { ...bundle, stats };
-        const supplementalResponses = await Promise.all(
-          supplementalKeys.map(async (key) => ({
-            key,
-            response: await fetchPlayerSupplemental(
+        const [stats, supplementalResponses] = await Promise.all([
+          getPlayerStatAggregates(
+            platform,
+            platformPlayerId,
+            playerAggregateSearchParams(activeGroup.id, outcomeSearch),
+            activeGroup.terms,
+            playerAggregateRequestOptions(activeGroup.id),
+          ),
+          Promise.all(
+            supplementalKeys.map(async (key) => ({
               key,
-              activeGroup.id,
-              platform,
-              platformPlayerId,
-              outcomeSearch,
-            ),
-          })),
-        );
+              response: await fetchPlayerSupplemental(
+                key,
+                activeGroup.id,
+                platform,
+                platformPlayerId,
+                outcomeSearch,
+              ),
+            })),
+          ),
+        ]);
+        let bundle: PlayerStatsOutcomeBundle = {
+          ...emptyPlayerStatsOutcomeBundle(option.key, option.label, outcomeSearch),
+          stats,
+        };
         for (const { key, response } of supplementalResponses) {
           bundle = bundleWithSupplementalResponse(bundle, key, response);
         }
@@ -1300,8 +1375,52 @@ const gameTypeSegmentOptions = [
   { value: "tournament", label: "Tournament" },
 ];
 
+const RANK_BENCHMARK_PARAMS = [
+  "rank-benchmark-rank",
+  "rank-benchmark-grouping",
+  "rank-benchmark-window",
+] as const;
+
+const KICKOFF_SPAWN_PARAMS = ["kickoff-shape", "kickoff-side"] as const;
+
+function copyParams(
+  target: URLSearchParams,
+  source: URLSearchParams,
+  keys: readonly string[],
+): void {
+  for (const key of keys) {
+    target.delete(key);
+    for (const value of source.getAll(key)) {
+      target.append(key, value);
+    }
+  }
+}
+
+function rankBenchmarkRequestSearch(baseSearch: string, fullSearch: string): string {
+  const params = new URLSearchParams(baseSearch);
+  copyParams(params, new URLSearchParams(fullSearch), RANK_BENCHMARK_PARAMS);
+  return params.toString();
+}
+
+function kickoffSpawnRequestSearch(baseSearch: string, fullSearch: string): string {
+  const params = new URLSearchParams(baseSearch);
+  copyParams(params, new URLSearchParams(fullSearch), KICKOFF_SPAWN_PARAMS);
+  return params.toString();
+}
+
 function playerStatsRequestSearchParams(search: string): URLSearchParams {
   const params = new URLSearchParams(search);
+  // Strip UI-only / supplemental-specific query params so toggling split view,
+  // rank benchmarks, or kickoff spawn filters does not unmount the profile or
+  // cache-bust unrelated backend endpoints.
+  params.delete("split-outcome");
+  for (const key of RANK_BENCHMARK_PARAMS) {
+    params.delete(key);
+  }
+  for (const key of KICKOFF_SPAWN_PARAMS) {
+    params.delete(key);
+  }
+
   const teamSize = params.get("team-size");
   if (teamSize == null) {
     params.set("team-size", defaultPlayerTeamSize);
@@ -1467,7 +1586,9 @@ function materializedStatsParamPath(pathname: string, search: string, enabled: b
 
 function searchWithPlayerOutcome(search: string, outcome: "win" | "loss"): string {
   const params = playerStatsRequestSearchParams(search);
-  params.delete("split-outcome");
+  const raw = new URLSearchParams(search);
+  copyParams(params, raw, RANK_BENCHMARK_PARAMS);
+  copyParams(params, raw, KICKOFF_SPAWN_PARAMS);
   params.set("player-outcome", outcome);
   const query = params.toString();
   return query ? `?${query}` : "";

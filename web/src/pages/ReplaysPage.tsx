@@ -96,9 +96,11 @@ export function ReplayListPage() {
   const [reloadNonce, setReloadNonce] = useState(0);
   const filterOptions = useReplayFilterOptions();
   const currentUser = useCurrentUser();
-  const { groups, refresh: refreshGroups } = useReplayGroups(currentUser != null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [allMatchingSelected, setAllMatchingSelected] = useState(false);
+  const { groups, refresh: refreshGroups } = useReplayGroups(
+    currentUser != null && (selectedIds.size > 0 || allMatchingSelected),
+  );
 
   useEffect(() => {
     setFilters(activeFilters);
@@ -240,18 +242,36 @@ export function ReplayListPage() {
     const uploaded: ReplayResponse[] = [];
     const failures: string[] = [];
     let authFailures = 0;
-    for (const [index, file] of files.entries()) {
-      setUploadProgress({ current: index + 1, total: files.length });
-      try {
-        uploaded.push(await uploadReplay(file));
-      } catch (err) {
-        const message = err instanceof Error ? err.message : "upload failed";
-        if (message.includes("missing bearer token")) {
-          authFailures += 1;
+    let completed = 0;
+    let nextIndex = 0;
+    const UPLOAD_CONCURRENCY = 3;
+    setUploadProgress({ current: 1, total: files.length });
+
+    async function runUploadWorker() {
+      while (nextIndex < files.length) {
+        const index = nextIndex++;
+        const file = files[index];
+        try {
+          uploaded.push(await uploadReplay(file));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "upload failed";
+          if (message.includes("missing bearer token")) {
+            authFailures += 1;
+          }
+          failures.push(`${file.name}: ${message}`);
+        } finally {
+          completed += 1;
+          setUploadProgress({
+            current: Math.min(completed + 1, files.length),
+            total: files.length,
+          });
         }
-        failures.push(`${file.name}: ${message}`);
       }
     }
+
+    await Promise.all(
+      Array.from({ length: Math.min(UPLOAD_CONCURRENCY, files.length) }, () => runUploadWorker()),
+    );
     setUploadProgress(null);
     if (authFailures > 0 && authFailures === failures.length) {
       setUploadError("Log in to upload replays");

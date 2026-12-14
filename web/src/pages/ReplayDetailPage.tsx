@@ -92,19 +92,13 @@ export function ReplayStatsPage() {
     [statGroup],
   );
 
+  // Load replay metadata once per replayId (leveraging the in-memory LRU cache)
+  // rather than forcing a no-store refetch on every stat-tab switch.
   useEffect(() => {
     let cancelled = false;
-
-    setMovementSummaries([]);
-    setPositioningSummaries([]);
-    setMovementSummariesError(null);
-    setPositioningSummariesError(null);
-    setMovementSummariesLoading(false);
-    setPositioningSummariesLoading(false);
     setReplayLoading(true);
     setReplayError(null);
-    const replayPromise = getReplay(replayId, { forceRefresh: true });
-    replayPromise
+    getReplay(replayId)
       .then((response) => {
         if (!cancelled) setReplay(response);
       })
@@ -114,6 +108,26 @@ export function ReplayStatsPage() {
       .finally(() => {
         if (!cancelled) setReplayLoading(false);
       });
+    return () => {
+      cancelled = true;
+    };
+  }, [replayId]);
+
+  const replayProcessedAt = replay?.id === replayId ? replay.processing_version.processed_at : null;
+  const replayPlayers = useMemo(
+    () => (replay?.id === replayId ? replay.players : null),
+    [replay, replayId],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    setMovementSummaries([]);
+    setPositioningSummaries([]);
+    setMovementSummariesError(null);
+    setPositioningSummariesError(null);
+    setMovementSummariesLoading(false);
+    setPositioningSummariesLoading(false);
 
     setStatsLoading(true);
     setStatsError(null);
@@ -141,38 +155,40 @@ export function ReplayStatsPage() {
     if (groupEventTypes.length === 0 && activeGroup.Detail) {
       setEvents([]);
       setEventsLoading(false);
-      return () => {
-        cancelled = true;
-      };
+    } else {
+      const processedAtPromise =
+        replayProcessedAt != null
+          ? Promise.resolve(replayProcessedAt)
+          : getReplay(replayId)
+              .then((response) => response.processing_version.processed_at ?? null)
+              .catch(() => null);
+      processedAtPromise
+        .then((processedAt) => listReplayEvents(replayId, groupEventTypes, processedAt))
+        .then((response) => {
+          if (!cancelled) setEvents(response.events);
+        })
+        .catch((err: Error) => {
+          if (!cancelled) setEventsError(err.message);
+        })
+        .finally(() => {
+          if (!cancelled) setEventsLoading(false);
+        });
     }
-    replayPromise
-      .catch(() => null)
-      .then((replayResponse) =>
-        listReplayEvents(
-          replayId,
-          groupEventTypes,
-          replayResponse?.processing_version.processed_at ?? null,
-        ),
-      )
-      .then((response) => {
-        if (!cancelled) setEvents(response.events);
-      })
-      .catch((err: Error) => {
-        if (!cancelled) setEventsError(err.message);
-      })
-      .finally(() => {
-        if (!cancelled) setEventsLoading(false);
-      });
+
+    const playersPromise =
+      replayPlayers != null
+        ? Promise.resolve(replayPlayers)
+        : getReplay(replayId)
+            .then((response) => response.players)
+            .catch(() => []);
 
     if (activeGroup.id === "movement") {
       setMovementSummariesLoading(true);
-      replayPromise
-        .catch(() => null)
-        .then((replayResponse) => {
-          if (!replayResponse) return [];
+      playersPromise
+        .then((players) => {
           const params = new URLSearchParams({ "replay-id": replayId });
           return Promise.all(
-            replayResponse.players
+            players
               .filter((player) => player.platform && player.platform_player_id)
               .map(async (player) => {
                 const response = await getPlayerMovementSummary(
@@ -201,13 +217,11 @@ export function ReplayStatsPage() {
 
     if (activeGroup.id === "positioning") {
       setPositioningSummariesLoading(true);
-      replayPromise
-        .catch(() => null)
-        .then((replayResponse) => {
-          if (!replayResponse) return [];
+      playersPromise
+        .then((players) => {
           const params = new URLSearchParams({ "replay-id": replayId });
           return Promise.all(
-            replayResponse.players
+            players
               .filter((player) => player.platform && player.platform_player_id)
               .map(async (player) => {
                 const response = await getPlayerPositioningSummary(
@@ -237,7 +251,14 @@ export function ReplayStatsPage() {
     return () => {
       cancelled = true;
     };
-  }, [activeGroup.id, activeGroup.usesAggregateStats, replayId]);
+  }, [
+    activeGroup.Detail,
+    activeGroup.id,
+    activeGroup.usesAggregateStats,
+    replayId,
+    replayPlayers,
+    replayProcessedAt,
+  ]);
 
   const activeStats = useMemo(
     () => filterStatsForGroup(stats?.stats ?? [], activeGroup),
