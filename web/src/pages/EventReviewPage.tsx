@@ -1,5 +1,5 @@
 import { Activity, Copy, ExternalLink, RotateCcw, SlidersHorizontal } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { listEventTypes } from "../api";
 import { groupEventTypesByCategory, isReviewSelectableEventType } from "../eventTypes";
@@ -61,12 +61,14 @@ export function EventsReviewPage() {
   function toggleEventType(eventType: string) {
     setFilters((current) => {
       const selected = new Set(current.eventTypes);
-      if (selected.has(eventType)) {
+      const removing = selected.has(eventType);
+      if (removing) {
         selected.delete(eventType);
       } else {
         selected.add(eventType);
       }
-      return { ...current, eventTypes: Array.from(selected) };
+      const next = { ...current, eventTypes: Array.from(selected) };
+      return removing ? clearModifiersForEventTypes(next, [eventType]) : next;
     });
   }
 
@@ -81,8 +83,29 @@ export function EventsReviewPage() {
           selected.add(eventType);
         }
       }
-      return { ...current, eventTypes: Array.from(selected) };
+      const next = { ...current, eventTypes: Array.from(selected) };
+      return allSelected ? clearModifiersForEventTypes(next, eventTypeKeys) : next;
     });
+  }
+
+  function toggleModifierValue(field: EventModifierFieldKey, value: string) {
+    setFilters((current) => {
+      const selected = new Set(current[field]);
+      if (selected.has(value)) {
+        selected.delete(value);
+      } else {
+        selected.add(value);
+      }
+      return { ...current, [field]: Array.from(selected) };
+    });
+  }
+
+  function clearModifierField(field: EventModifierFieldKey) {
+    setFilters((current) => ({ ...current, [field]: [] }));
+  }
+
+  function clearModifiersForEventType(eventType: string) {
+    setFilters((current) => clearModifiersForEventTypes(current, [eventType]));
   }
 
   function clearFilters() {
@@ -90,13 +113,10 @@ export function EventsReviewPage() {
     navigate("/events/review");
   }
 
-  function applyFlickPreset(preset: "all" | "reverse" | "side") {
-    setFilters((current) => ({
-      ...current,
-      eventTypes: ["flick"],
-      payloadKind: preset === "reverse" ? "reverse" : "",
-      payloadSetupRotationDirection: preset === "side" ? "left,right" : "",
-    }));
+  function handleStartReview(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const query = eventReviewFiltersToParams(filters).toString();
+    window.location.assign(query ? `/events/review/open?${query}` : "/events/review/open");
   }
 
   const selectedEventTypes = new Set(filters.eventTypes);
@@ -208,22 +228,6 @@ export function EventsReviewPage() {
       onChange: (value) => updateFilter("detector", value),
     },
     {
-      id: "event-payload-kind",
-      label: "Flick type",
-      value: filters.payloadKind,
-      name: "payload-kind",
-      options: flickTypeFilterOptions,
-      onChange: (value) => updateFilter("payloadKind", value),
-    },
-    {
-      id: "event-payload-setup-rotation-direction",
-      label: "Flick side",
-      value: filters.payloadSetupRotationDirection,
-      name: "payload-setup-rotation-direction",
-      options: flickSideFilterOptions,
-      onChange: (value) => updateFilter("payloadSetupRotationDirection", value),
-    },
-    {
       id: "event-uploaded-after",
       label: "Uploaded after",
       value: filters.createdAfter,
@@ -326,6 +330,7 @@ export function EventsReviewPage() {
         method="get"
         action="/events/review/open"
         autoComplete="off"
+        onSubmit={handleStartReview}
       >
         <section className="event-filter-panel">
           <div className="panel-heading">
@@ -343,30 +348,6 @@ export function EventsReviewPage() {
 
           <StatusLine loading={loadingEventTypes} error={error} />
 
-          <div className="event-review-preset-row" aria-label="Flick review presets">
-            <button
-              className="secondary-button"
-              type="button"
-              onClick={() => applyFlickPreset("all")}
-            >
-              All flicks
-            </button>
-            <button
-              className="secondary-button"
-              type="button"
-              onClick={() => applyFlickPreset("reverse")}
-            >
-              Reverse flicks
-            </button>
-            <button
-              className="secondary-button"
-              type="button"
-              onClick={() => applyFlickPreset("side")}
-            >
-              Side flicks
-            </button>
-          </div>
-
           <div className="event-type-groups" aria-label="Event types">
             {eventTypeGroups.map((group) => {
               const eventTypeKeys = group.eventTypes.map((eventType) => eventType.key);
@@ -375,6 +356,11 @@ export function EventsReviewPage() {
               ).length;
               const allSelected =
                 selectedInGroup === eventTypeKeys.length && eventTypeKeys.length > 0;
+              const visibleModifiers = eventTypeModifierConfigs.filter(
+                (config) =>
+                  eventTypeKeys.includes(config.eventType) &&
+                  (selectedEventTypes.has(config.eventType) || hasActiveModifiers(filters, config)),
+              );
               return (
                 <section key={group.category} className="event-type-group">
                   <div className="event-type-group-heading">
@@ -394,25 +380,94 @@ export function EventsReviewPage() {
                     </label>
                   </div>
                   <div className="event-type-grid">
-                    {group.eventTypes.map((eventType) => (
-                      <label
-                        key={eventType.key}
-                        className={`check-tile ${selectedEventTypes.has(eventType.key) ? "selected" : ""}`}
-                      >
-                        <input
-                          type="checkbox"
-                          name="event-type"
-                          value={eventType.key}
-                          checked={selectedEventTypes.has(eventType.key)}
-                          onChange={() => toggleEventType(eventType.key)}
-                        />
-                        <span>
-                          <strong>{eventType.display_name || eventType.key}</strong>
-                          <small>{eventType.key}</small>
-                        </span>
-                      </label>
-                    ))}
+                    {group.eventTypes.map((eventType) => {
+                      const modifierConfig = eventTypeModifierConfigByKey.get(eventType.key);
+                      const activeModifierCount = modifierConfig
+                        ? countActiveModifiers(filters, modifierConfig)
+                        : 0;
+                      return (
+                        <label
+                          key={eventType.key}
+                          className={`check-tile ${selectedEventTypes.has(eventType.key) ? "selected" : ""}`}
+                        >
+                          <input
+                            type="checkbox"
+                            name="event-type"
+                            value={eventType.key}
+                            checked={selectedEventTypes.has(eventType.key)}
+                            onChange={() => toggleEventType(eventType.key)}
+                          />
+                          <span>
+                            <strong>{eventType.display_name || eventType.key}</strong>
+                            <small>
+                              {activeModifierCount > 0
+                                ? `${eventType.key} · ${activeModifierCount} ${activeModifierCount === 1 ? "modifier" : "modifiers"}`
+                                : eventType.key}
+                            </small>
+                          </span>
+                        </label>
+                      );
+                    })}
                   </div>
+                  {visibleModifiers.map((config) => {
+                    const anyActive = hasActiveModifiers(filters, config);
+                    return (
+                      <div
+                        key={config.eventType}
+                        className="event-type-modifiers"
+                        aria-label={`${config.label} modifiers`}
+                      >
+                        <div className="event-type-modifiers-header">
+                          <strong>{config.label} modifiers</strong>
+                          {anyActive ? (
+                            <button
+                              type="button"
+                              className="event-type-modifiers-clear"
+                              onClick={() => clearModifiersForEventType(config.eventType)}
+                            >
+                              Clear
+                            </button>
+                          ) : null}
+                        </div>
+                        <div className="event-type-modifier-rows">
+                          {config.dimensions.map((dimension) => {
+                            const selectedValues = filters[dimension.field];
+                            return (
+                              <div key={dimension.id} className="event-type-modifier-row">
+                                <span className="event-type-modifier-label">{dimension.label}</span>
+                                <div className="event-type-modifier-chips">
+                                  <button
+                                    type="button"
+                                    className={`event-modifier-chip ${selectedValues.length === 0 ? "active" : ""}`}
+                                    aria-pressed={selectedValues.length === 0}
+                                    onClick={() => clearModifierField(dimension.field)}
+                                  >
+                                    Any
+                                  </button>
+                                  {dimension.options.map((option) => {
+                                    const active = selectedValues.includes(option.value);
+                                    return (
+                                      <button
+                                        key={option.value}
+                                        type="button"
+                                        className={`event-modifier-chip ${active ? "active" : ""}`}
+                                        aria-pressed={active}
+                                        onClick={() =>
+                                          toggleModifierValue(dimension.field, option.value)
+                                        }
+                                      >
+                                        {option.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </section>
               );
             })}
@@ -443,8 +498,8 @@ export function EventsReviewPage() {
               <dd>{selectedCount > 0 ? selectedEventText : "All"}</dd>
             </div>
             <div>
-              <dt>Classifications</dt>
-              <dd>{eventReviewClassificationSummary(filters)}</dd>
+              <dt>Modifiers</dt>
+              <dd>{eventReviewModifierSummary(filters)}</dd>
             </div>
           </dl>
           <div className="review-actions">
@@ -561,8 +616,9 @@ interface EventReviewFilterForm {
   replayDateBefore: string;
   eventCreatedAfter: string;
   eventCreatedBefore: string;
-  payloadKind: string;
-  payloadSetupRotationDirection: string;
+  payloadKinds: string[];
+  payloadDirections: string[];
+  payloadSetupRotationDirections: string[];
   uploader: string;
   group: string;
   project: string;
@@ -617,19 +673,90 @@ const eventPlaylistOptions = [
   { value: "local", label: "Local Lobby" },
 ];
 
-const flickTypeFilterOptions = [
-  { value: "", label: "Any flick type" },
-  { value: "reverse", label: "Reverse" },
-  { value: "other", label: "Other" },
+type EventModifierFieldKey = "payloadKinds" | "payloadDirections";
+
+interface EventModifierDimension {
+  id: string;
+  label: string;
+  field: EventModifierFieldKey;
+  options: FilterOptionConfig[];
+}
+
+interface EventTypeModifierConfig {
+  eventType: string;
+  label: string;
+  dimensions: EventModifierDimension[];
+}
+
+const eventTypeModifierConfigs: EventTypeModifierConfig[] = [
+  {
+    eventType: "flick",
+    label: "Flick",
+    dimensions: [
+      {
+        id: "flick-kind",
+        label: "Kind",
+        field: "payloadKinds",
+        options: [
+          { value: "forward", label: "Forward" },
+          { value: "side", label: "Side" },
+          { value: "reverse", label: "Reverse" },
+          { value: "musty", label: "Musty" },
+          { value: "breezi", label: "Breezi" },
+          { value: "other", label: "Other" },
+        ],
+      },
+      {
+        id: "flick-direction",
+        label: "Direction",
+        field: "payloadDirections",
+        options: [
+          { value: "left", label: "Left" },
+          { value: "right", label: "Right" },
+          { value: "center", label: "Center" },
+        ],
+      },
+    ],
+  },
 ];
 
-const flickSideFilterOptions = [
-  { value: "", label: "Any flick side" },
-  { value: "left,right", label: "Left or right" },
-  { value: "left", label: "Left" },
-  { value: "right", label: "Right" },
-  { value: "unknown", label: "Unknown" },
-];
+const eventTypeModifierConfigByKey = new Map(
+  eventTypeModifierConfigs.map((config) => [config.eventType, config]),
+);
+
+function clearModifiersForEventTypes(
+  filters: EventReviewFilterForm,
+  removedEventTypes: string[],
+): EventReviewFilterForm {
+  let next = filters;
+  for (const eventType of removedEventTypes) {
+    const config = eventTypeModifierConfigByKey.get(eventType);
+    if (!config) continue;
+    for (const dimension of config.dimensions) {
+      if (next[dimension.field].length > 0) {
+        next = { ...next, [dimension.field]: [] };
+      }
+    }
+    if (eventType === "flick" && next.payloadSetupRotationDirections.length > 0) {
+      next = { ...next, payloadSetupRotationDirections: [] };
+    }
+  }
+  return next;
+}
+
+function countActiveModifiers(
+  filters: EventReviewFilterForm,
+  config: EventTypeModifierConfig,
+): number {
+  return config.dimensions.reduce((total, dimension) => total + filters[dimension.field].length, 0);
+}
+
+function hasActiveModifiers(
+  filters: EventReviewFilterForm,
+  config: EventTypeModifierConfig,
+): boolean {
+  return countActiveModifiers(filters, config) > 0;
+}
 
 function defaultEventReviewFilters(): EventReviewFilterForm {
   return {
@@ -651,8 +778,9 @@ function defaultEventReviewFilters(): EventReviewFilterForm {
     replayDateBefore: "",
     eventCreatedAfter: "",
     eventCreatedBefore: "",
-    payloadKind: "",
-    payloadSetupRotationDirection: "",
+    payloadKinds: [],
+    payloadDirections: [],
+    payloadSetupRotationDirections: [],
     uploader: "",
     group: "",
     project: "",
@@ -681,12 +809,9 @@ function eventReviewFiltersFromParams(params: URLSearchParams): EventReviewFilte
     replayDateBefore: params.get("replay-date-before") ?? defaults.replayDateBefore,
     eventCreatedAfter: params.get("event-created-after") ?? defaults.eventCreatedAfter,
     eventCreatedBefore: params.get("event-created-before") ?? defaults.eventCreatedBefore,
-    payloadKind: multiParamValue(params, "payload-kind", defaults.payloadKind),
-    payloadSetupRotationDirection: multiParamValue(
-      params,
-      "payload-setup-rotation-direction",
-      defaults.payloadSetupRotationDirection,
-    ),
+    payloadKinds: multiParamValues(params, "payload-kind"),
+    payloadDirections: multiParamValues(params, "payload-direction"),
+    payloadSetupRotationDirections: multiParamValues(params, "payload-setup-rotation-direction"),
     uploader: params.get("uploader") ?? defaults.uploader,
     group: params.get("group") ?? defaults.group,
     project: params.get("project") ?? defaults.project,
@@ -716,12 +841,15 @@ function eventReviewFiltersToParams(filters: EventReviewFilterForm): URLSearchPa
   appendIfPresent(params, "replay-date-before", filters.replayDateBefore);
   appendIfPresent(params, "event-created-after", filters.eventCreatedAfter);
   appendIfPresent(params, "event-created-before", filters.eventCreatedBefore);
-  appendMultiValueParam(params, "payload-kind", filters.payloadKind);
-  appendMultiValueParam(
-    params,
-    "payload-setup-rotation-direction",
-    filters.payloadSetupRotationDirection,
-  );
+  for (const kind of filters.payloadKinds) {
+    appendIfPresent(params, "payload-kind", kind);
+  }
+  for (const direction of filters.payloadDirections) {
+    appendIfPresent(params, "payload-direction", direction);
+  }
+  for (const direction of filters.payloadSetupRotationDirections) {
+    appendIfPresent(params, "payload-setup-rotation-direction", direction);
+  }
   appendIfPresent(params, "uploader", filters.uploader);
   appendIfPresent(params, "group", filters.group);
   appendIfPresent(params, "project", filters.project);
@@ -736,27 +864,37 @@ function appendIfPresent(params: URLSearchParams, key: string, value: string) {
   }
 }
 
-function appendMultiValueParam(params: URLSearchParams, key: string, value: string) {
-  for (const part of value.split(",")) {
-    appendIfPresent(params, key, part);
+function multiParamValues(params: URLSearchParams, key: string): string[] {
+  const values: string[] = [];
+  for (const raw of params.getAll(key)) {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed && !values.includes(trimmed)) {
+        values.push(trimmed);
+      }
+    }
   }
-}
-
-function multiParamValue(params: URLSearchParams, key: string, fallback: string): string {
-  const values = params.getAll(key).filter((value) => value.trim());
-  return values.length > 0 ? values.join(",") : fallback;
+  return values;
 }
 
 function eventReviewProParam(value: string | null): EventReviewProFilter {
   return value === "true" || value === "false" ? value : "";
 }
 
-function eventReviewClassificationSummary(filters: EventReviewFilterForm): string {
-  const labels = [
-    optionLabelForValue(flickTypeFilterOptions, filters.payloadKind),
-    optionLabelForValue(flickSideFilterOptions, filters.payloadSetupRotationDirection),
-  ].filter((label): label is string => label != null);
-  return labels.length > 0 ? labels.join(" · ") : "Any";
+function eventReviewModifierSummary(filters: EventReviewFilterForm): string {
+  const labels: string[] = [];
+  for (const config of eventTypeModifierConfigs) {
+    for (const dimension of config.dimensions) {
+      for (const value of filters[dimension.field]) {
+        const label = optionLabelForValue(dimension.options, value);
+        if (label) labels.push(label);
+      }
+    }
+  }
+  for (const legacyDirection of filters.payloadSetupRotationDirections) {
+    labels.push(legacyDirection);
+  }
+  return labels.length > 0 ? labels.join(" · ") : "None";
 }
 
 function optionLabelForValue(options: FilterOptionConfig[], value: string): string | null {

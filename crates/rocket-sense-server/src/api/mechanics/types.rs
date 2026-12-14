@@ -139,6 +139,13 @@ pub struct MechanicEventsQuery {
     pub payload_kinds: Vec<String>,
     #[serde(
         default,
+        rename = "payload-direction",
+        alias = "payloadDirection",
+        deserialize_with = "deserialize_string_vec"
+    )]
+    pub payload_directions: Vec<String>,
+    #[serde(
+        default,
         rename = "payload-setup-rotation-direction",
         alias = "payloadSetupRotationDirection",
         deserialize_with = "deserialize_string_vec"

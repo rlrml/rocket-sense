@@ -119,6 +119,7 @@ pub(super) fn find_mechanic_events_query<'args>(
     filters: &'args MechanicEventFilters,
     visibility_mode: MechanicEventVisibility,
 ) -> QueryBuilder<'args, Postgres> {
+    let unreviewed_only = filters.review_status.as_deref() == Some("unreviewed");
     let mut builder = QueryBuilder::<Postgres>::new(
         r#"
         SELECT
@@ -144,27 +145,55 @@ pub(super) fn find_mechanic_events_query<'args>(
             NULL::text AS reason,
             COALESCE(payload.payload, '{}'::jsonb) AS payload,
             event.created_at,
+        "#,
+    );
+    if unreviewed_only {
+        builder.push(
+            r#"
+            NULL::uuid AS latest_review_id,
+            NULL::text AS review_status,
+            "#,
+        );
+    } else {
+        builder.push(
+            r#"
             review.id AS latest_review_id,
             review.status AS review_status,
+            "#,
+        );
+    }
+    // Join `play_events` to `replays` solely via `canonical_analysis_run_id`
+    // (each analysis run belongs to a single replay). Repeating
+    // `replay.id = event.replay_id` causes PostgreSQL to multiply both
+    // selectivities, underestimating join rows by ~N and falling back to a
+    // full sequential scan of `play_events` instead of walking
+    // `replays_replay_date_id_idx` with incremental sort + LIMIT.
+    builder.push(
+        r#"
             ARRAY(
                 SELECT DISTINCT event_tag.tag
                 FROM event_tags event_tag
                 WHERE event_tag.event_id = event.id
                 ORDER BY event_tag.tag
             ) AS tags
-        FROM play_events event
+        FROM replays replay
+        JOIN play_events event
+          ON event.analysis_run_id = replay.canonical_analysis_run_id
         JOIN event_types event_type
           ON event_type.id = event.event_type_id
         LEFT JOIN play_event_payloads payload
           ON payload.event_id = event.id
-        JOIN replays replay
-          ON replay.id = event.replay_id
         LEFT JOIN replay_players replay_player
           ON replay_player.replay_id = event.replay_id
          AND event.primary_subject_kind = 'player'
          AND replay_player.platform IS NOT NULL
          AND replay_player.platform_player_id IS NOT NULL
          AND concat(replay_player.platform, ':', replay_player.platform_player_id) = event.primary_subject_id
+        "#,
+    );
+    if !unreviewed_only {
+        builder.push(
+            r#"
         LEFT JOIN LATERAL (
             SELECT id, status
             FROM event_reviews
@@ -172,9 +201,10 @@ pub(super) fn find_mechanic_events_query<'args>(
             ORDER BY created_at DESC
             LIMIT 1
         ) review ON TRUE
-        WHERE event.analysis_run_id = replay.canonical_analysis_run_id
-        "#,
-    );
+            "#,
+        );
+    }
+    builder.push(" WHERE replay.canonical_analysis_run_id IS NOT NULL");
 
     if visibility_mode != MechanicEventVisibility::Admin {
         let viewer_user_id = match visibility_mode {
@@ -245,17 +275,19 @@ pub(super) fn find_mechanic_events_query<'args>(
     }
     append_replay_set_filters(&mut builder, &filters.replay_set, "replay");
     if let Some(replay_id) = filters.replay_id {
-        builder.push(" AND event.replay_id = ").push_bind(replay_id);
+        builder.push(" AND replay.id = ").push_bind(replay_id);
     }
     if let Some(confidence) = filters.min_confidence {
         builder
             .push(" AND event.confidence >= ")
             .push_bind(confidence);
     }
-    if let Some(status) = &filters.review_status {
-        if status == "unreviewed" {
-            builder.push(" AND review.id IS NULL");
-        } else if status != "all" {
+    if unreviewed_only {
+        builder.push(
+            " AND NOT EXISTS (SELECT 1 FROM event_reviews review WHERE review.event_id = event.id)",
+        );
+    } else if let Some(status) = &filters.review_status {
+        if status != "all" {
             builder.push(" AND review.status = ").push_bind(status);
         }
     }
@@ -270,6 +302,7 @@ pub(super) fn find_mechanic_events_query<'args>(
             .push_bind(event_created_before);
     }
     push_payload_text_filter(&mut builder, "kind", &filters.payload_kinds);
+    push_payload_text_filter(&mut builder, "direction", &filters.payload_directions);
     push_payload_text_filter(
         &mut builder,
         "setup_rotation_direction",

@@ -110,14 +110,15 @@ impl MechanicEventsQuery {
                         Some(parse_datetime_filter("event-created-before", value)?);
                 }
                 "payload-kind" | "payloadKind" if !value.is_empty() => {
-                    parsed.payload_kinds.push(value.to_owned());
+                    push_csv_values(&mut parsed.payload_kinds, value);
+                }
+                "payload-direction" | "payloadDirection" if !value.is_empty() => {
+                    push_csv_values(&mut parsed.payload_directions, value);
                 }
                 "payload-setup-rotation-direction" | "payloadSetupRotationDirection"
                     if !value.is_empty() =>
                 {
-                    parsed
-                        .payload_setup_rotation_directions
-                        .push(value.to_owned());
+                    push_csv_values(&mut parsed.payload_setup_rotation_directions, value);
                 }
                 "count" => {
                     parsed.count = if value.is_empty() {
@@ -145,6 +146,15 @@ fn non_empty_string(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+fn push_csv_values(target: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            target.push(trimmed.to_owned());
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct MechanicEventFilters {
     /// Replay-level filters shared with `api::replay_set`. Always built with
@@ -167,6 +177,7 @@ pub(super) struct MechanicEventFilters {
     pub(super) event_created_after: Option<DateTime<Utc>>,
     pub(super) event_created_before: Option<DateTime<Utc>>,
     pub(super) payload_kinds: Vec<String>,
+    pub(super) payload_directions: Vec<String>,
     pub(super) payload_setup_rotation_directions: Vec<String>,
     pub(super) count: u32,
     pub(super) offset: u32,
@@ -192,6 +203,7 @@ impl Default for MechanicEventFilters {
             event_created_after: None,
             event_created_before: None,
             payload_kinds: Vec::new(),
+            payload_directions: Vec::new(),
             payload_setup_rotation_directions: Vec::new(),
             count: DEFAULT_EVENT_REVIEW_PAGE_SIZE,
             offset: 0,
@@ -260,6 +272,7 @@ impl MechanicEventFilters {
             event_created_after: query.event_created_after,
             event_created_before: query.event_created_before,
             payload_kinds: normalize_terms(query.payload_kinds),
+            payload_directions: normalize_terms(query.payload_directions),
             payload_setup_rotation_directions: normalize_terms(
                 query.payload_setup_rotation_directions,
             ),
@@ -415,6 +428,15 @@ impl MechanicEventFilters {
         )?;
         payload_kinds.sort();
         payload_kinds.dedup();
+        let mut payload_directions = json_string_vec(
+            object
+                .get("payloadDirections")
+                .or_else(|| object.get("payload-directions"))
+                .or_else(|| object.get("payloadDirection"))
+                .or_else(|| object.get("payload-direction")),
+        )?;
+        payload_directions.sort();
+        payload_directions.dedup();
         let mut payload_setup_rotation_directions = json_string_vec(
             object
                 .get("payloadSetupRotationDirections")
@@ -547,6 +569,7 @@ impl MechanicEventFilters {
             event_created_after,
             event_created_before,
             payload_kinds: normalize_terms(payload_kinds),
+            payload_directions: normalize_terms(payload_directions),
             payload_setup_rotation_directions: normalize_terms(payload_setup_rotation_directions),
             count,
             offset,

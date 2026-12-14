@@ -285,6 +285,9 @@ fn event_review_playlist_url_with_offset(filters: &MechanicEventFilters, offset:
     for kind in &filters.payload_kinds {
         query.append_pair("payload-kind", kind);
     }
+    for direction in &filters.payload_directions {
+        query.append_pair("payload-direction", direction);
+    }
     for direction in &filters.payload_setup_rotation_directions {
         query.append_pair("payload-setup-rotation-direction", direction);
     }
@@ -363,6 +366,7 @@ pub(super) fn playlist_spec_from_filters(filters: &MechanicEventFilters) -> Valu
                 "eventCreatedAfter": filters.event_created_after,
                 "eventCreatedBefore": filters.event_created_before,
                 "payloadKinds": filters.payload_kinds,
+                "payloadDirections": filters.payload_directions,
                 "payloadSetupRotationDirections": filters.payload_setup_rotation_directions,
             },
         },

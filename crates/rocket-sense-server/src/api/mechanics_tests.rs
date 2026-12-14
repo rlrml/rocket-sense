@@ -63,6 +63,7 @@ fn event_review_playlist_url_preserves_filter_fields() {
         event_created_after: Some("2026-04-01T00:00:00Z".parse().unwrap()),
         event_created_before: Some("2026-04-02T00:00:00Z".parse().unwrap()),
         payload_kinds: vec!["reverse".to_owned()],
+        payload_directions: vec!["left".to_owned(), "right".to_owned()],
         payload_setup_rotation_directions: vec!["left".to_owned(), "right".to_owned()],
         count: Some(1000),
         offset: Some(25),
@@ -116,6 +117,8 @@ fn event_review_playlist_url_preserves_filter_fields() {
         "2026-04-02T00:00:00+00:00".into()
     )));
     assert!(pairs.contains(&("payload-kind".into(), "reverse".into())));
+    assert!(pairs.contains(&("payload-direction".into(), "left".into())));
+    assert!(pairs.contains(&("payload-direction".into(), "right".into())));
     assert!(pairs.contains(&("payload-setup-rotation-direction".into(), "left".into())));
     assert!(pairs.contains(&("payload-setup-rotation-direction".into(), "right".into())));
     assert!(pairs.contains(&("count".into(), "1000".into())));
@@ -267,6 +270,7 @@ fn event_review_playlist_query_filters_payload_classifications() {
     let filters = MechanicEventFilters::from_query(MechanicEventsQuery {
         mechanic: vec!["flick".to_owned()],
         payload_kinds: vec!["reverse".to_owned()],
+        payload_directions: vec!["left".to_owned(), "right".to_owned()],
         payload_setup_rotation_directions: vec!["left".to_owned(), "right".to_owned()],
         count: Some(10),
         ..MechanicEventsQuery::default()
@@ -278,6 +282,39 @@ fn event_review_playlist_query_filters_payload_classifications() {
 
     assert!(sql.contains("payload.payload ->> $"));
     assert!(sql.contains("= ANY($"));
+}
+
+#[test]
+fn event_review_unreviewed_query_uses_anti_join_and_single_replay_join_key() {
+    let filters = MechanicEventFilters::from_query(MechanicEventsQuery {
+        review_status: Some("unreviewed".to_owned()),
+        count: Some(100),
+        ..MechanicEventsQuery::default()
+    })
+    .unwrap();
+
+    let builder = find_mechanic_events_query(&filters, MechanicEventVisibility::Public);
+    let sql = builder.sql();
+
+    assert!(sql.contains("ON event.analysis_run_id = replay.canonical_analysis_run_id"));
+    assert!(
+        !sql.contains("ON replay.id = event.replay_id"),
+        "redundant replay_id join predicate causes Postgres to underestimate join rows and seq-scan play_events: {sql}"
+    );
+    assert!(sql.contains("NOT EXISTS (SELECT 1 FROM event_reviews"));
+    assert!(!sql.contains("LEFT JOIN LATERAL"));
+}
+
+#[test]
+fn mechanic_events_query_splits_comma_separated_payload_filters() {
+    let query = MechanicEventsQuery::from_raw_query(Some(
+        "event-type=flick&payload-kind=reverse,side&payload-direction=left,right&payload-setup-rotation-direction=left,right",
+    ))
+    .unwrap();
+
+    assert_eq!(query.payload_kinds, ["reverse", "side"]);
+    assert_eq!(query.payload_directions, ["left", "right"]);
+    assert_eq!(query.payload_setup_rotation_directions, ["left", "right"]);
 }
 
 #[test]

@@ -395,6 +395,7 @@ fn push_evaluation_label_filters<'a>(
         }
     }
     push_review_snapshot_payload_text_filter(builder, "kind", &filters.payload_kinds);
+    push_review_snapshot_payload_text_filter(builder, "direction", &filters.payload_directions);
     push_review_snapshot_payload_text_filter(
         builder,
         "setup_rotation_direction",
@@ -413,6 +414,7 @@ fn push_review_snapshot_payload_text_filter<'a>(
     }
     let path = match key {
         "kind" => "'{payload,kind}'",
+        "direction" => "'{payload,direction}'",
         "setup_rotation_direction" => "'{payload,setup_rotation_direction}'",
         _ => return,
     };
@@ -481,6 +483,7 @@ fn push_evaluation_candidate_filters<'a>(
             .push_bind(event_created_before);
     }
     push_payload_text_filter(builder, "kind", &filters.payload_kinds);
+    push_payload_text_filter(builder, "direction", &filters.payload_directions);
     push_payload_text_filter(
         builder,
         "setup_rotation_direction",
