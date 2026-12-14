@@ -259,7 +259,7 @@ function FilmRoomPlayer({ replayId, mistakes, markers, focusKey, focusName }: Fi
             fromReplayPlayerPlugin(
               createBallchasingOverlayPlugin({
                 showFloatingNames: false,
-                showFloatingBoostBars: true,
+                showFloatingBoostBars: false,
                 showTeamBoostHud: false,
               }),
             ),
@@ -269,10 +269,9 @@ function FilmRoomPlayer({ replayId, mistakes, markers, focusKey, focusName }: Fi
         playerRef.current = player;
         replayModelRef.current = replay;
         setDuration(player.duration);
-        unsubscribe = player.subscribe(() => {
+        unsubscribe = player.subscribe((state) => {
           const active = playerRef.current;
           if (!active) return;
-          const state = active.getState();
           // Natural end of the replay (loop is off, the player rests paused).
           // An engaged cinematic also pauses the transport, so gate on it.
           if (
@@ -309,16 +308,23 @@ function FilmRoomPlayer({ replayId, mistakes, markers, focusKey, focusName }: Fi
     };
   }, [replayId]);
 
-  // Sample the playhead for the timeline. 100ms + a linear CSS transition on
-  // the progress fill reads smoothly without re-rendering at frame rate.
+  // Sample the playhead for the timeline only while playing or when the
+  // cinematic tour is driving the clock, instead of re-rendering 10x/sec idle.
   useEffect(() => {
     if (status !== "ready") return;
-    const id = window.setInterval(() => {
+    if (!userPlaying) {
       const player = playerRef.current;
       if (player) setCurrentTime(player.getState().currentTime);
+      return;
+    }
+    const id = window.setInterval(() => {
+      const player = playerRef.current;
+      if (!player) return;
+      const nextTime = player.getState().currentTime;
+      setCurrentTime((prev) => (Math.abs(prev - nextTime) < 0.01 ? prev : nextTime));
     }, 100);
     return () => window.clearInterval(id);
-  }, [status]);
+  }, [status, userPlaying]);
 
   // (Re)build the tour whenever the mistake list or focus player changes.
   useEffect(() => {

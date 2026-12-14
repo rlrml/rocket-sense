@@ -111,11 +111,16 @@ export function createMistakeCinematicDirector(
   const fromQuat = new THREE.Quaternion();
   const tmpPos = new THREE.Vector3();
   const tmpTarget = new THREE.Vector3();
+  const birdsPosVec = new THREE.Vector3();
+  const birdsTargetVec = new THREE.Vector3(0, 0, 0);
+  const bangPosVec = new THREE.Vector3();
+  const bangTargetVec = new THREE.Vector3();
   const tmpQuatA = new THREE.Quaternion();
   const tmpQuatB = new THREE.Quaternion();
   const tmpMat = new THREE.Matrix4();
   const tmpProj = new THREE.Vector3();
   const worldUp = new THREE.Vector3(0, 1, 0);
+  const calloutTextCache = new Map<string, string>();
 
   const freeLook = createFreeLookControl({
     player,
@@ -251,8 +256,8 @@ export function createMistakeCinematicDirector(
     // The tiny +z keeps lookAt's up vector resolvable when looking straight
     // down (same trick as viewer.js's birdsPos z=0.01).
     return {
-      pos: new THREE.Vector3(0, height, 0.01),
-      target: new THREE.Vector3(0, 0, 0),
+      pos: birdsPosVec.set(0, height, 0.01),
+      target: birdsTargetVec.set(0, 0, 0),
     };
   }
 
@@ -331,8 +336,8 @@ export function createMistakeCinematicDirector(
     const posScene = uuToScene(camX, camY, camZ);
     const targetScene = uuToScene(targetX, targetY, car.z);
     return {
-      pos: new THREE.Vector3(posScene.x, posScene.y, posScene.z),
-      target: new THREE.Vector3(targetScene.x, targetScene.y, targetScene.z),
+      pos: bangPosVec.set(posScene.x, posScene.y, posScene.z),
+      target: bangTargetVec.set(targetScene.x, targetScene.y, targetScene.z),
     };
   }
 
@@ -559,7 +564,11 @@ export function createMistakeCinematicDirector(
     const inBirdsPath = view.message === "birds_path";
     const keepMistakeColor = !inBirdsPath || m.kind === "too_far_from_play";
     const color = keepMistakeColor ? (MISTAKE_COLORS[m.kind] ?? DEFAULT_CALLOUT_COLOR) : teamColor;
-    const text = resolveCalloutText(view.message, replay, m, focusIdx, resolveTeammateIdx());
+    let text = calloutTextCache.get(view.message);
+    if (text === undefined) {
+      text = resolveCalloutText(view.message, replay, m, focusIdx, resolveTeammateIdx());
+      calloutTextCache.set(view.message, text);
+    }
 
     let anchorUu = resolveAnchorUu(render);
     if (view.anchorTeammate) {

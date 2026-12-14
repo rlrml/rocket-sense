@@ -215,21 +215,25 @@ function useReplayDateLabels(goals: GoalRow[], enabled: boolean): Map<string, st
       return;
     }
     let cancelled = false;
-    void Promise.allSettled(
-      replayIds.map(async (replayId) => {
-        const replay = await getReplay(replayId);
-        const date = replay.replay_date || replay.created_at;
-        return [replayId, date ? formatReplayDate(date) : null] as const;
-      }),
-    ).then((results) => {
-      if (cancelled) return;
-      const next = new Map<string, string>();
-      for (const result of results) {
-        if (result.status === "fulfilled" && result.value[1]) {
-          next.set(result.value[0], result.value[1]);
+    const next = new Map<string, string>();
+    let index = 0;
+    const CONCURRENCY = 6;
+    const runWorker = async () => {
+      while (!cancelled && index < replayIds.length) {
+        const replayId = replayIds[index++];
+        try {
+          const replay = await getReplay(replayId);
+          const date = replay.replay_date || replay.created_at;
+          if (date) next.set(replayId, formatReplayDate(date));
+        } catch {
+          // Ignore individual replay metadata lookup errors.
         }
       }
-      setLabels(next);
+    };
+    void Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, replayIds.length) }, () => runWorker()),
+    ).then(() => {
+      if (!cancelled) setLabels(new Map(next));
     });
     return () => {
       cancelled = true;

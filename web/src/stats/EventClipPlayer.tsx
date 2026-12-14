@@ -411,7 +411,8 @@ export function EventClipPlayer({
       if (directorRef.current?.director.isEngaged()) {
         return;
       }
-      const time = active.getState().currentTime;
+      const state = active.getState();
+      const time = state.currentTime;
       if (time >= loop.end || time < loop.start - 0.05) {
         if (time >= loop.end && appliedClipKeyRef.current != null) {
           onClipEndRef.current?.(appliedClipKeyRef.current);
@@ -419,7 +420,7 @@ export function EventClipPlayer({
         active.seek(loop.start);
         directorRef.current?.director.notifyExternalSeek();
       }
-      if (!active.getState().playing) {
+      if (!state.playing) {
         active.play();
       }
     }, 500);
@@ -486,7 +487,7 @@ export function EventClipPlayer({
             fromReplayPlayerPlugin(
               createBallchasingOverlayPlugin({
                 showFloatingNames: false,
-                showFloatingBoostBars: true,
+                showFloatingBoostBars: false,
                 showTeamBoostHud: false,
               }),
             ),
@@ -494,15 +495,14 @@ export function EventClipPlayer({
         });
         player.setFreeCameraPreset("side");
         unsubscribeBeforeRender = player.onBeforeRender((info) => {
-          renderStatsRef.current = {
-            count: renderStatsRef.current.count + 1,
-            frameIndex: info.frameIndex,
-            time: info.currentTime,
-          };
+          const stats = renderStatsRef.current;
+          stats.count += 1;
+          stats.frameIndex = info.frameIndex;
+          stats.time = info.currentTime;
         });
         // Keep the active clip looping and never let it rest paused: reseek to the
         // start when it runs past the window, and resume play if anything stopped it.
-        unsubscribe = player.subscribe(() => {
+        unsubscribe = player.subscribe((state) => {
           const loop = loopRef.current;
           const active = playerRef.current;
           if (!loop || !active) {
@@ -512,7 +512,7 @@ export function EventClipPlayer({
           if (directorRef.current?.director.isEngaged()) {
             return;
           }
-          const time = active.getState().currentTime;
+          const time = state.currentTime;
           if (time >= loop.end || time < loop.start - 0.05) {
             if (time >= loop.end && appliedClipKeyRef.current != null) {
               onClipEndRef.current?.(appliedClipKeyRef.current);
@@ -520,7 +520,7 @@ export function EventClipPlayer({
             active.seek(loop.start);
             directorRef.current?.director.notifyExternalSeek();
           }
-          if (!active.getState().playing) {
+          if (!state.playing) {
             active.play();
           }
         });

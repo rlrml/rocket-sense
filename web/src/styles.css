@@ -9185,14 +9185,13 @@ tbody tr:last-child td {
   z-index: 6;
   max-width: 200px;
   padding: 7px 10px;
-  background: rgba(18, 24, 40, 0.94);
+  background: rgba(18, 24, 40, 0.96);
   color: #e6ecf5;
   border: 1px solid transparent;
   border-radius: 8px;
   font-size: var(--text-xs);
   font-weight: var(--fw-medium);
   line-height: 1.4;
-  backdrop-filter: blur(6px);
   pointer-events: none;
 }
 
@@ -9215,10 +9214,9 @@ tbody tr:last-child td {
   height: 100%;
   align-items: center;
   justify-content: center;
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(15, 23, 42, 0.24);
   pointer-events: none;
   z-index: 4;
-  backdrop-filter: blur(0.6px);
 }
 
 .aw-rewind-overlay svg {
@@ -11239,13 +11237,7 @@ tbody tr:last-child td {
    fan-out) is still in flight renders a shimmer instead of a misleading "—". */
 .gse-cell-skeleton {
   border-radius: 7px;
-  background: linear-gradient(
-    90deg,
-    var(--surface-muted, #eef1f6) 25%,
-    var(--border, #dde3ec) 37%,
-    var(--surface-muted, #eef1f6) 63%
-  );
-  background-size: 400% 100%;
+  background: var(--border, #dde3ec);
   animation: gse-skeleton-shimmer 1.4s ease-in-out infinite;
 }
 
@@ -11263,12 +11255,13 @@ tbody tr:last-child td {
 }
 
 @keyframes gse-skeleton-shimmer {
-  0% {
-    background-position: 100% 50%;
+  0%,
+  100% {
+    opacity: 0.45;
   }
 
-  100% {
-    background-position: 0 50%;
+  50% {
+    opacity: 0.9;
   }
 }
 
@@ -12069,7 +12062,6 @@ tbody tr:last-child td {
   border-radius: inherit;
   background: var(--team-blue);
   opacity: 0.55;
-  transition: width 0.1s linear;
   pointer-events: none;
 }
 
@@ -12082,7 +12074,6 @@ tbody tr:last-child td {
   transform: translate(-50%, -50%);
   background: var(--text-strong);
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.35);
-  transition: left 0.1s linear;
   pointer-events: none;
   z-index: 3;
 }

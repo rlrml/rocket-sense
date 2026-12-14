@@ -122,7 +122,7 @@ export function ScoringTouchHeatmap3D({
           environment: false,
           effects: false,
           initialCameraPreset: "side",
-          preserveDrawingBuffer: true,
+          preserveDrawingBuffer: false,
         });
         sceneRef.current = scene;
         scene.setPoints(scenePointsRef.current, pointLayerOptions);
@@ -143,16 +143,55 @@ export function ScoringTouchHeatmap3D({
     const root = containerRef.current;
     if (!root) return;
 
-    const onPointerMove = (event: PointerEvent) => {
-      const scene = sceneRef.current;
-      if (!scene) return;
-      const rect = root.getBoundingClientRect();
-      const point = scene.pickPoint<ScoringTouchPoint>(event.clientX, event.clientY)?.metadata;
-      setTooltip(
-        point ? { x: event.clientX - rect.left, y: event.clientY - rect.top, point } : null,
-      );
+    let cachedRect: DOMRect | null = null;
+    const invalidateRect = () => {
+      cachedRect = null;
     };
-    const onPointerLeave = () => setTooltip(null);
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(invalidateRect) : null;
+    resizeObserver?.observe(root);
+    window.addEventListener("scroll", invalidateRect, { passive: true });
+    window.addEventListener("resize", invalidateRect, { passive: true });
+
+    let rafId: number | null = null;
+    let pendingMove: { clientX: number; clientY: number } | null = null;
+
+    const flushPointerMove = () => {
+      rafId = null;
+      const move = pendingMove;
+      pendingMove = null;
+      const scene = sceneRef.current;
+      if (!scene || !move) return;
+      if (!cachedRect) cachedRect = root.getBoundingClientRect();
+      const point = scene.pickPoint<ScoringTouchPoint>(move.clientX, move.clientY)?.metadata;
+      if (!point) {
+        setTooltip((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const x = Math.round(move.clientX - cachedRect.left);
+      const y = Math.round(move.clientY - cachedRect.top);
+      setTooltip((prev) => {
+        if (prev && prev.point === point && Math.abs(prev.x - x) < 2 && Math.abs(prev.y - y) < 2) {
+          return prev;
+        }
+        return { x, y, point };
+      });
+    };
+
+    const onPointerMove = (event: PointerEvent) => {
+      pendingMove = { clientX: event.clientX, clientY: event.clientY };
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(flushPointerMove);
+      }
+    };
+    const onPointerLeave = () => {
+      pendingMove = null;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      setTooltip(null);
+    };
     const onPointerDown = (event: PointerEvent) => {
       const scene = sceneRef.current;
       if (!scene || event.button !== 0) return;
@@ -163,16 +202,32 @@ export function ScoringTouchHeatmap3D({
     root.addEventListener("pointerleave", onPointerLeave);
     root.addEventListener("pointerdown", onPointerDown);
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
+      window.removeEventListener("scroll", invalidateRect);
+      window.removeEventListener("resize", invalidateRect);
       root.removeEventListener("pointermove", onPointerMove);
       root.removeEventListener("pointerleave", onPointerLeave);
       root.removeEventListener("pointerdown", onPointerDown);
     };
   }, [onPointClick]);
 
-  const touchCount = points.length;
-  const goalCount = points.filter((point) => point.kind === "goal").length;
-  const shotCount = points.filter((point) => point.kind === "shot").length;
-  const playerCount = new Set(points.map((point) => point.playerKey)).size;
+  const { touchCount, goalCount, shotCount, playerCount } = useMemo(() => {
+    let goals = 0;
+    let shots = 0;
+    const players = new Set<string>();
+    for (const point of points) {
+      if (point.kind === "goal") goals += 1;
+      else if (point.kind === "shot") shots += 1;
+      players.add(point.playerKey);
+    }
+    return {
+      touchCount: points.length,
+      goalCount: goals,
+      shotCount: shots,
+      playerCount: players.size,
+    };
+  }, [points]);
 
   return (
     <div className="scoring-touch-heatmap">

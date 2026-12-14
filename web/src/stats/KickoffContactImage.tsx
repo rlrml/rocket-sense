@@ -1,5 +1,6 @@
 import { createPlayerFromParsed, type ReplayLoadResult, type ReplayPlayer } from "@rlrml/player";
 import { useEffect, useRef, useState } from "react";
+import { LruCache } from "../apiCache";
 import {
   CONTACT_CAMERA_FOV,
   CONTACT_CAMERA_HEIGHT,
@@ -12,9 +13,10 @@ import { preloadReplay } from "./replayModel";
 
 const CONTACT_IMAGE_WIDTH = 720;
 const CONTACT_IMAGE_HEIGHT = 450;
-const CONTACT_IMAGE_CACHE_VERSION = "v5";
-const BATCH_DELAY_MS = 50;
-const contactImageCache = new Map<string, Promise<string>>();
+const CONTACT_IMAGE_CACHE_VERSION = "v6";
+const MAX_CACHED_CONTACT_IMAGES = 48;
+const BATCH_DELAY_MS = 100;
+const contactImageCache = new LruCache<string, Promise<string>>(MAX_CACHED_CONTACT_IMAGES);
 const contactImageBatches = new Map<string, ContactImageBatch>();
 
 interface ContactImageRequest {
@@ -73,7 +75,7 @@ export function KickoffContactImage({ replayId, frame }: KickoffContactImageProp
           observer.disconnect();
         }
       },
-      { rootMargin: "1600px 0px" },
+      { rootMargin: "400px 0px" },
     );
     observer.observe(element);
     return () => observer.disconnect();
@@ -118,7 +120,9 @@ export function KickoffContactImage({ replayId, frame }: KickoffContactImageProp
 }
 
 function loadContactImage(replayId: string, frame: number): Promise<string> {
-  const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+  // 720x450 at 1x is already >2x the rendered card thumbnail width; clamping
+  // pixelRatio to 1 avoids 4x GPU fill + PNG/WebP encode cost on HiDPI displays.
+  const pixelRatio = 1;
   const key = [
     CONTACT_IMAGE_CACHE_VERSION,
     replayId,
@@ -245,13 +249,39 @@ async function captureContactImagesFromParsed(
       player.seek(request.time);
       request.camera.setup(player);
       await waitAnimationFrames(Math.max(1, request.settleFrames + 1));
-      results.push({ dataUrl: renderer.domElement.toDataURL("image/png") });
+      results.push({ dataUrl: await canvasToDataUrlAsync(renderer.domElement) });
     }
     return results;
   } finally {
     player.destroy();
     container.remove();
   }
+}
+
+function canvasToDataUrlAsync(canvas: HTMLCanvasElement): Promise<string> {
+  if (typeof canvas.toBlob !== "function") {
+    return Promise.resolve(canvas.toDataURL("image/png"));
+  }
+  return new Promise((resolve) => {
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          resolve(canvas.toDataURL("image/png"));
+          return;
+        }
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          resolve(
+            typeof reader.result === "string" ? reader.result : canvas.toDataURL("image/png"),
+          );
+        };
+        reader.onerror = () => resolve(canvas.toDataURL("image/png"));
+        reader.readAsDataURL(blob);
+      },
+      "image/webp",
+      0.88,
+    );
+  });
 }
 
 function waitAnimationFrames(count: number): Promise<void> {

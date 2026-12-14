@@ -101,6 +101,7 @@ export class ChevronPathOverlay {
   private readonly tmpPos = new THREE.Vector3();
   private readonly tmpTan = new THREE.Vector3();
   private readonly tmpWorld = new THREE.Vector3();
+  private readonly seenPads = new Set<number>();
   // Geometry cache: `control` is memoized once per director, but update() runs
   // every rendered frame — rebuilding the Catmull-Rom curve (and its ~200-entry
   // arc-length table) plus hundreds of Vector3 control points per frame is
@@ -328,7 +329,8 @@ export class ChevronPathOverlay {
     }
 
     // Pad flare + floater synced to the pulse sweeping the nearest chevron.
-    const seenPads = new Set<number>();
+    const seenPads = this.seenPads;
+    seenPads.clear();
     for (const anim of this.cachedPadAnims) {
       const dist = Math.abs(anim.bestI - pulsePos);
       const kk = Math.max(0, 1 - dist / WAVE_WIDTH);
